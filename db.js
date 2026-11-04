@@ -118,11 +118,26 @@ UserSchema.index({ customerId: 1 });
 TransferSchema.index({ version: 1, monthIndex: 1 });
 DisbursalSchema.index({ version: 1, monthIndex: 1 });
 
+const PersonalEntrySchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  user: { type: String, required: true, default: 'PLSSV' },
+  type: { type: String, required: true, enum: ['AC', 'EXPENSE', 'OTHERSIDE_INWARD'] },
+  version: { type: String, default: 'JV_1.0' },
+  monthIndex: { type: Number, required: true },
+  amount: { type: Number, required: true },
+  reason: { type: String, default: '' },
+  date: { type: String, default: () => new Date().toISOString().split('T')[0] },
+  createdAt: { type: String, default: () => new Date().toISOString() }
+}, { timestamps: true });
+
+PersonalEntrySchema.index({ user: 1, monthIndex: 1, type: 1 });
+
 const User = mongoose.model('User', UserSchema);
 const Customer = mongoose.model('Customer', CustomerSchema);
 const Transfer = mongoose.model('Transfer', TransferSchema);
 const Disbursal = mongoose.model('Disbursal', DisbursalSchema);
 const BackupLog = mongoose.model('BackupLog', BackupLogSchema);
+const PersonalEntry = mongoose.model('PersonalEntry', PersonalEntrySchema);
 
 // Simple secure hash
 function hashPassword(password) {
@@ -554,12 +569,55 @@ const DB = {
     return true;
   },
 
+  // ==========================================
+  // PLSSV PERSONAL TRACKER (A/C & EXPENSES)
+  // ==========================================
+  async getPersonalEntries(user = 'PLSSV', monthIndex = null) {
+    const filter = { user: (user || 'PLSSV').trim() };
+    if (monthIndex !== null && monthIndex !== undefined && !isNaN(parseInt(monthIndex))) {
+      filter.monthIndex = parseInt(monthIndex);
+    }
+    const entries = await PersonalEntry.find(filter).sort({ createdAt: -1 }).lean();
+    return entries.map(e => ({
+      id: e.id,
+      user: e.user,
+      type: e.type,
+      monthIndex: e.monthIndex,
+      amount: e.amount,
+      reason: e.reason || '',
+      date: e.date || '',
+      createdAt: e.createdAt
+    }));
+  },
+
+  async addPersonalEntry({ user = 'PLSSV', type, monthIndex, amount, reason = '', date }) {
+    const cleanAmount = parseFloat(amount) || 0;
+    if (cleanAmount <= 0) throw new Error('Amount must be greater than zero');
+    const newEntry = {
+      id: `PERS_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      user: (user || 'PLSSV').trim(),
+      type: (type || 'EXPENSE').toUpperCase(),
+      monthIndex: parseInt(monthIndex),
+      amount: cleanAmount,
+      reason: (reason || '').trim(),
+      date: date || new Date().toISOString().split('T')[0],
+      createdAt: new Date().toISOString()
+    };
+    await PersonalEntry.create(newEntry);
+    return newEntry;
+  },
+
+  async deletePersonalEntry(id) {
+    await PersonalEntry.deleteOne({ id });
+    return true;
+  },
+
   // Compute sequential carry-forward balances across months 0 to targetMonthIndex
-  async getAccountsSummary(version = 'JV_1.0', targetMonthIndex = 0) {
+  async getAccountsSummary(version = 'JV_1.0', targetMonthIndex = 0, preloadedCustomers = null, preloadedAcc = null) {
     const targetMIdx = parseInt(targetMonthIndex);
     const config = CHIT_CONFIGS[version] || CHIT_CONFIGS['JV_1.0'] || CHIT_CONFIGS['JV_3.0'] || {};
-    const customers = await this.getCustomers(version);
-    const acc = await this.getAccountsData();
+    const customers = preloadedCustomers || await this.getCustomers(version);
+    const acc = preloadedAcc || await this.getAccountsData();
 
     // Track running balances across months
     let runningBalances = {};
@@ -849,8 +907,16 @@ const DB = {
     let allTransfers = [];
     let allDisbursals = [];
 
-    for (const v of versions) {
-      const summary = await this.getAccountsSummary(v, targetMonthIndex);
+    const acc = await this.getAccountsData();
+    const [cust1, cust2, cust3] = await Promise.all([
+      this.getCustomers('JV_1.0', 'All'),
+      this.getCustomers('JV_2.0', 'All'),
+      this.getCustomers('JV_3.0', 'All')
+    ]);
+    const customersByVersion = { 'JV_1.0': cust1, 'JV_2.0': cust2, 'JV_3.0': cust3 };
+    const summaries = await Promise.all(versions.map(v => this.getAccountsSummary(v, targetMonthIndex, customersByVersion[v], acc)));
+
+    for (const summary of summaries) {
       totalCollectionsCR += summary.collectionsCR || 0;
       totalOutsideCR += summary.outsideCR || 0;
       totalDisbursalsDR += summary.disbursalsDR || 0;
@@ -910,24 +976,79 @@ const DB = {
   // ==========================================
   // MASTER ADMIN SUPERVISORY ANALYTICS
   // ==========================================
-  async getMasterPartnerAnalytics(referralName = 'PLSSV', targetVersion = null) {
-    const acc = await this.getAccountsData();
+  async getMasterPartnerAnalytics(referralName = 'PLSSV', targetVersion = null, targetMonthIndex = null, preloadedData = null) {
+    const acc = (preloadedData && preloadedData.acc) || await this.getAccountsData();
     const isOverallPartner = referralName === 'Overall' || referralName === 'All';
     const versions = (targetVersion && targetVersion !== 'Overall') ? [targetVersion] : ['JV_1.0', 'JV_2.0', 'JV_3.0'];
 
+    if (targetMonthIndex === null || targetMonthIndex === undefined || isNaN(parseInt(targetMonthIndex))) {
+      const today = new Date();
+      const calMonth = today.getMonth() + 1;
+      targetMonthIndex = (calMonth - 10 + 12) % 12;
+    } else {
+      targetMonthIndex = parseInt(targetMonthIndex);
+    }
+
     let overallCR = 0;
     let overallDR = 0;
+    let currentMonthCR = 0;
+    let currentMonthDR = 0;
+    let previousMonthCarryForward = 0;
+    let currentTransfersReceived = 0;
+    let currentTransfersSent = 0;
+    let currentSentTransfersList = [];
+    let currentReceivedTransfersList = [];
+
     let versionBreakdown = {};
     let allPartnerCustomers = [];
     let pendingCustomers = [];
     let withdrawnCustomers = [];
 
-    for (const ver of versions) {
+    // Parallel fetch & calculate across versions
+    const versionResults = await Promise.all(versions.map(async (ver) => {
       const config = CHIT_CONFIGS[ver] || {};
-      const customers = isOverallPartner ? await this.getCustomers(ver, 'All') : await this.getCustomers(ver, referralName);
+      const allCustomers = (preloadedData && preloadedData[ver] && preloadedData[ver].allCustomers)
+        ? preloadedData[ver].allCustomers
+        : await this.getCustomers(ver, 'All');
+      const customers = isOverallPartner ? allCustomers : allCustomers.filter(c => c.referral === referralName);
+      const accSummary = await this.getAccountsSummary(ver, targetMonthIndex, allCustomers, acc);
+
+      let verSentTransfers = [];
+      let verReceivedTransfers = [];
+      let verMonthCR = 0;
+      let verMonthDR = 0;
+      let verCarryForward = 0;
+      let verTransfersRecv = 0;
+      let verTransfersSent = 0;
+
+      if (isOverallPartner) {
+        verMonthCR = accSummary.collectionsCR || 0;
+        verMonthDR = accSummary.disbursalsDR || 0;
+        verCarryForward = (accSummary.partnerBalances || []).reduce((sum, p) => sum + (p.openingBalance || 0), 0);
+        (accSummary.transfers || []).forEach(t => {
+          verSentTransfers.push(t);
+          verReceivedTransfers.push(t);
+        });
+      } else {
+        const pStat = (accSummary.partnerBalances || []).find(p => p.referral === referralName);
+        if (pStat) {
+          verMonthCR = pStat.collectionsCR || 0;
+          verMonthDR = pStat.disbursalsDR || 0;
+          verCarryForward = pStat.openingBalance || 0;
+          verTransfersRecv = pStat.transfersIn || 0;
+          verTransfersSent = pStat.transfersOut || 0;
+        }
+        (accSummary.transfers || []).forEach(t => {
+          if (t.fromReferral === referralName) verSentTransfers.push(t);
+          if (t.toReferral === referralName) verReceivedTransfers.push(t);
+        });
+      }
 
       let verCR = 0;
       let verDR = 0;
+      let verPartnerCustomers = [];
+      let verPendingCustomers = [];
+      let verWithdrawnCustomers = [];
 
       customers.forEach(c => {
         const scheme = (config.schemes && config.schemes[c.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: parseInt(c.schemeType) || 1000 };
@@ -953,11 +1074,11 @@ const DB = {
           unpaidMonthsList
         };
 
-        allPartnerCustomers.push(custEntry);
+        verPartnerCustomers.push(custEntry);
 
         if (unpaidMonthsList.length > 0) {
           const totalDue = unpaidMonthsList.reduce((sum, item) => sum + item.payable, 0);
-          pendingCustomers.push({
+          verPendingCustomers.push({
             ...custEntry,
             totalDue,
             unpaidCount: unpaidMonthsList.length
@@ -967,7 +1088,7 @@ const DB = {
         if (c.withdrawal && c.withdrawal.isWithdrawn) {
           const wAmt = c.withdrawal.amount || (scheme.received ? scheme.received[0] : 0);
           verDR += wAmt;
-          withdrawnCustomers.push({
+          verWithdrawnCustomers.push({
             ...custEntry,
             withdrawnAmount: wAmt,
             withdrawnDate: c.withdrawal.withdrawDate,
@@ -976,17 +1097,47 @@ const DB = {
         }
       });
 
-      overallCR += verCR;
-      overallDR += verDR;
-
-      versionBreakdown[ver] = {
-        version: ver,
+      return {
+        ver,
         customerCount: customers.length,
-        collectionsCR: verCR,
-        payoutsDR: verDR,
-        net: verCR - verDR
+        verCR,
+        verDR,
+        verMonthCR,
+        verMonthDR,
+        verCarryForward,
+        verTransfersRecv,
+        verTransfersSent,
+        verSentTransfers,
+        verReceivedTransfers,
+        verPartnerCustomers,
+        verPendingCustomers,
+        verWithdrawnCustomers
       };
-    }
+    }));
+
+    versionResults.forEach(vr => {
+      overallCR += vr.verCR;
+      overallDR += vr.verDR;
+      currentMonthCR += vr.verMonthCR;
+      currentMonthDR += vr.verMonthDR;
+      previousMonthCarryForward += vr.verCarryForward;
+      currentTransfersReceived += vr.verTransfersRecv;
+      currentTransfersSent += vr.verTransfersSent;
+      currentSentTransfersList.push(...vr.verSentTransfers);
+      currentReceivedTransfersList.push(...vr.verReceivedTransfers);
+
+      allPartnerCustomers.push(...vr.verPartnerCustomers);
+      pendingCustomers.push(...vr.verPendingCustomers);
+      withdrawnCustomers.push(...vr.verWithdrawnCustomers);
+
+      versionBreakdown[vr.ver] = {
+        version: vr.ver,
+        customerCount: vr.customerCount,
+        collectionsCR: vr.verCR,
+        payoutsDR: vr.verDR,
+        net: vr.verCR - vr.verDR
+      };
+    });
 
     const sentTransfers = isOverallPartner
       ? (acc.transfers || [])
@@ -1000,6 +1151,16 @@ const DB = {
     return {
       partner: isOverallPartner ? 'Overall (All Partners)' : referralName,
       targetVersion: targetVersion || 'Overall',
+      targetMonthIndex,
+      currentMonthCR,
+      currentMonthDR,
+      previousMonthCarryForward,
+      currentMonthTransfers: {
+        sent: currentSentTransfersList,
+        received: currentReceivedTransfersList,
+        totalSent: isOverallPartner ? 0 : currentTransfersSent,
+        totalReceived: isOverallPartner ? 0 : currentTransfersReceived
+      },
       overallCR,
       overallDR,
       netCash: isOverallPartner ? (overallCR - overallDR) : (overallCR + totalReceived - overallDR - totalSent),
@@ -1017,7 +1178,30 @@ const DB = {
     };
   },
 
-  async getMasterConsolidatedSummary(targetVersion = null) {
+  async getMasterConsolidatedSummary(targetVersion = null, targetMonthIndex = null) {
+    if (targetMonthIndex === null || targetMonthIndex === undefined || isNaN(parseInt(targetMonthIndex))) {
+      const today = new Date();
+      const calMonth = today.getMonth() + 1;
+      targetMonthIndex = (calMonth - 10 + 12) % 12;
+    } else {
+      targetMonthIndex = parseInt(targetMonthIndex);
+    }
+
+    const versions = (targetVersion && targetVersion !== 'Overall') ? [targetVersion] : ['JV_1.0', 'JV_2.0', 'JV_3.0'];
+
+    // Preload acc and all customers in ONE parallel batch
+    const [acc, ...customersByVersion] = await Promise.all([
+      this.getAccountsData(),
+      ...versions.map(ver => this.getCustomers(ver, 'All'))
+    ]);
+
+    const preloadedData = { acc };
+    versions.forEach((ver, idx) => {
+      preloadedData[ver] = {
+        allCustomers: customersByVersion[idx]
+      };
+    });
+
     let partnerOverview = {};
     CORE_REFERRALS.forEach(r => {
       partnerOverview[r] = {
@@ -1025,6 +1209,11 @@ const DB = {
         totalCustomers: 0,
         totalCR: 0,
         totalDR: 0,
+        currentMonthCR: 0,
+        currentMonthDR: 0,
+        previousMonthCarryForward: 0,
+        transfersIn: 0,
+        transfersOut: 0,
         pendingCount: 0,
         withdrawnCount: 0
       };
@@ -1032,25 +1221,45 @@ const DB = {
 
     let overallAllJVCR = 0;
     let overallAllJVDR = 0;
+    let currentMonthAllJVCR = 0;
+    let currentMonthAllJVDR = 0;
+    let currentMonthCarryForward = 0;
     let totalAllCustomers = 0;
     let totalAllWithdrawn = 0;
 
-    for (const r of CORE_REFERRALS) {
-      const analytics = await this.getMasterPartnerAnalytics(r, targetVersion);
+    // Run all partner analytics in parallel using preloaded data
+    const analyticsList = await Promise.all(
+      CORE_REFERRALS.map(r => this.getMasterPartnerAnalytics(r, targetVersion, targetMonthIndex, preloadedData))
+    );
+
+    analyticsList.forEach((analytics, idx) => {
+      const r = CORE_REFERRALS[idx];
       partnerOverview[r].totalCustomers = analytics.totalCustomers;
       partnerOverview[r].totalCR = analytics.overallCR;
       partnerOverview[r].totalDR = analytics.overallDR;
+      partnerOverview[r].currentMonthCR = analytics.currentMonthCR || 0;
+      partnerOverview[r].currentMonthDR = analytics.currentMonthDR || 0;
+      partnerOverview[r].previousMonthCarryForward = analytics.previousMonthCarryForward || 0;
+      partnerOverview[r].transfersIn = analytics.currentMonthTransfers?.totalReceived || 0;
+      partnerOverview[r].transfersOut = analytics.currentMonthTransfers?.totalSent || 0;
       partnerOverview[r].pendingCount = analytics.pendingCustomers.length;
       partnerOverview[r].withdrawnCount = analytics.withdrawnCustomers.length;
 
       overallAllJVCR += analytics.overallCR;
       overallAllJVDR += analytics.overallDR;
+      currentMonthAllJVCR += (analytics.currentMonthCR || 0);
+      currentMonthAllJVDR += (analytics.currentMonthDR || 0);
+      currentMonthCarryForward += (analytics.previousMonthCarryForward || 0);
       totalAllCustomers += analytics.totalCustomers;
       totalAllWithdrawn += analytics.withdrawnCustomers.length;
-    }
+    });
 
     return {
       targetVersion: targetVersion || 'Overall',
+      targetMonthIndex,
+      currentMonthAllJVCR,
+      currentMonthAllJVDR,
+      currentMonthCarryForward,
       overallAllJVCR,
       overallAllJVDR,
       netAllJVBalance: overallAllJVCR - overallAllJVDR,

@@ -371,13 +371,15 @@ async function handleRequest(req, res) {
       if (pathname === '/api/master/partner-analytics' && method === 'GET') {
         const referral = parsedUrl.query.referral || 'PLSSV';
         const targetVersion = parsedUrl.query.version || null;
-        const analytics = await DB.getMasterPartnerAnalytics(referral, targetVersion);
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const analytics = await DB.getMasterPartnerAnalytics(referral, targetVersion, monthIndex);
         return sendJSON(res, 200, { success: true, analytics });
       }
 
       if (pathname === '/api/master/consolidated-summary' && method === 'GET') {
         const targetVersion = parsedUrl.query.version || null;
-        const summary = await DB.getMasterConsolidatedSummary(targetVersion);
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const summary = await DB.getMasterConsolidatedSummary(targetVersion, monthIndex);
         return sendJSON(res, 200, { success: true, summary });
       }
 
@@ -387,6 +389,41 @@ async function handleRequest(req, res) {
         const force = parsedUrl.query.force === 'true';
         const result = await processMonthlyBackupEmail(force);
         return sendJSON(res, 200, { success: true, result });
+      }
+
+      // 12. PLSSV Personal Collection & Expense Tracker
+      if (pathname === '/api/personal-tracker' && method === 'GET') {
+        const user = parsedUrl.query.user || 'PLSSV';
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const entries = await DB.getPersonalEntries(user, monthIndex);
+        return sendJSON(res, 200, { success: true, entries });
+      }
+
+      if (pathname === '/api/personal-tracker' && method === 'POST') {
+        const body = await parseBody(req);
+        const { user, type, monthIndex, amount, reason, date } = body;
+        if (monthIndex === undefined || amount === undefined || !type) {
+          return sendJSON(res, 400, { success: false, message: 'type, monthIndex and amount are required' });
+        }
+        const entry = await DB.addPersonalEntry({
+          user: user || 'PLSSV',
+          type,
+          monthIndex,
+          amount,
+          reason,
+          date
+        });
+        return sendJSON(res, 201, { success: true, message: 'Entry saved', entry });
+      }
+
+      if (pathname === '/api/personal-tracker' && method === 'DELETE') {
+        const body = await parseBody(req);
+        const id = (body && body.id) || parsedUrl.query.id;
+        if (!id) {
+          return sendJSON(res, 400, { success: false, message: 'id is required' });
+        }
+        await DB.deletePersonalEntry(id);
+        return sendJSON(res, 200, { success: true, message: 'Entry deleted' });
       }
 
 

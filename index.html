@@ -346,9 +346,11 @@
       const [coreReferrals, setCoreReferrals] = useState(window.CORE_REFERRALS || ['PLSSV', 'Arun', 'Varatha', 'Ramana', 'Vicky']);
       const isMasterAdmin = user && user.role === 'admin' && user.username === 'admin';
       const isPartnerAdmin = user && user.role === 'admin' && user.username !== 'admin';
+      const isPLSSV = user && (user.username === 'PLSSV' || user.referral === 'PLSSV');
 
       const [selectedVersion, setSelectedVersion] = useState(isMasterAdmin ? 'Overall' : 'JV_1.0');
-      const [currentTab, setCurrentTab] = useState(isMasterAdmin ? 'master_overview' : 'passbook');
+      const [currentTab, setCurrentTab] = useState(isMasterAdmin ? 'master_current_month' : 'passbook');
+      const [targetPassbookCustId, setTargetPassbookCustId] = useState(null);
 
       const [customers, setCustomers] = useState([]);
       const [isLoading, setIsLoading] = useState(false);
@@ -409,7 +411,7 @@
         localStorage.setItem('jv_logged_user', JSON.stringify(loggedInUser));
         if (loggedInUser.username === 'admin') {
           setSelectedVersion('Overall');
-          setCurrentTab('master_overview');
+          setCurrentTab('master_current_month');
         } else {
           setSelectedVersion('JV_1.0');
           setCurrentTab('passbook');
@@ -434,6 +436,8 @@
 
       const activeConfig = configs[selectedVersion] || configs['JV_1.0'] || configs['JV_3.0'] || {};
       const versionOptions = isMasterAdmin ? ['Overall', ...Object.keys(configs)] : Object.keys(configs);
+      const currentAdminMonthIdx = getCurrentSchemeMonthIndex(selectedVersion || 'JV_1.0');
+      const currentAdminMonthName = (configs['JV_1.0']?.months || [])[currentAdminMonthIdx]?.name || 'Current Month';
 
       return (
         <div className="app-container fade-in">
@@ -508,9 +512,21 @@
 
           {/* Navigation Tabs based on Role */}
           <div className="tabs" style={{ marginBottom: '22px' }}>
-            {/* MASTER ADMIN TABS (Overview, Partner Inspector, Master Accounts) */}
+            {/* MASTER ADMIN TABS (Current Month, Overview, Partner Inspector, Master Accounts) */}
             {isMasterAdmin && (
               <>
+                <button
+                  className={`tabbtn ${currentTab === 'master_current_month' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('master_current_month')}
+                  style={{
+                    background: currentTab === 'master_current_month' ? '#0b1f3a' : '#ffffff',
+                    color: currentTab === 'master_current_month' ? '#ffffff' : '#0b1f3a',
+                    border: '1.5px solid #0b1f3a',
+                    fontWeight: '800'
+                  }}
+                >
+                  🗓️ Current Month ({currentAdminMonthName})
+                </button>
                 <button
                   className={`tabbtn ${currentTab === 'master_overview' ? 'active' : ''}`}
                   onClick={() => setCurrentTab('master_overview')}
@@ -550,6 +566,20 @@
                 >
                   📒 My Balance Sheet ({user.referral})
                 </button>
+                {isPLSSV && (
+                  <button
+                    className={`tabbtn ${currentTab === 'plssv_tracker' ? 'active' : ''}`}
+                    onClick={() => setCurrentTab('plssv_tracker')}
+                    style={{
+                      background: currentTab === 'plssv_tracker' ? '#7c3aed' : '#ffffff',
+                      color: currentTab === 'plssv_tracker' ? '#ffffff' : '#7c3aed',
+                      border: '1.5px solid #7c3aed',
+                      fontWeight: '800'
+                    }}
+                  >
+                    💼 PLSSV Personal Tracker
+                  </button>
+                )}
                 <button
                   className={`tabbtn ${currentTab === 'add_customer' ? 'active' : ''}`}
                   onClick={() => setCurrentTab('add_customer')}
@@ -595,6 +625,15 @@
 
           {/* Main View Container */}
           <div className="view-container">
+            {/* 0. MASTER CURRENT MONTH OVERVIEW */}
+            {currentTab === 'master_current_month' && isMasterAdmin && (
+              <MasterCurrentMonthView
+                configs={configs}
+                version={selectedVersion}
+                coreReferrals={coreReferrals}
+              />
+            )}
+
             {/* 1. MASTER ADMIN OVERVIEW */}
             {currentTab === 'master_overview' && isMasterAdmin && (
               <MasterAdminOverviewView
@@ -630,6 +669,7 @@
                 version={selectedVersion}
                 customers={customers}
                 coreReferrals={coreReferrals}
+                targetCustomerId={targetPassbookCustId}
               />
             )}
 
@@ -657,6 +697,11 @@
                 customers={customers}
                 coreReferrals={coreReferrals}
                 refreshData={loadCustomers}
+                onPaymentSuccess={async (savedCustId) => {
+                  await loadCustomers();
+                  setTargetPassbookCustId(savedCustId);
+                  setCurrentTab('passbook');
+                }}
               />
             )}
 
@@ -677,6 +722,15 @@
                 configs={configs}
                 selectedVersion={selectedVersion}
                 customers={customers}
+              />
+            )}
+
+            {/* 6C. PLSSV PERSONAL TRACKER */}
+            {currentTab === 'plssv_tracker' && isPartnerAdmin && isPLSSV && (
+              <PLSSVPersonalTrackerView
+                user={user}
+                configs={configs}
+                version={selectedVersion}
               />
             )}
 
@@ -986,6 +1040,403 @@
       return 0;
     }
 
+    function calculateCustomerTotalPaid(c, configs = window.CHIT_CONFIGS || {}) {
+      const cfg = configs[c.version] || configs['JV_1.0'] || configs['JV_3.0'] || {};
+      const sch = (cfg.schemes && cfg.schemes[c.schemeType]) || (cfg.schemes && Object.values(cfg.schemes)[0]) || { basePayable: parseInt(c.schemeType) || 1000 };
+      let paidSum = 0;
+      (c.payments || []).forEach((p, payIdx) => {
+        if (p && p.isPaid) {
+          paidSum += (sch.monthlyPayable && sch.monthlyPayable[payIdx]) || sch.basePayable || 1000;
+        }
+      });
+      return paidSum;
+    }
+
+    // ==========================================
+    // 1. MASTER ADMIN CURRENT MONTH OVERVIEW
+    // ==========================================
+    function MasterCurrentMonthView({ configs, version, coreReferrals }) {
+      const currentMonthIndex = getCurrentSchemeMonthIndex(version || 'JV_1.0');
+      const activeCfg = (configs && (configs[version] || configs['JV_1.0'])) || window.CHIT_CONFIGS?.['JV_1.0'] || {};
+      const currentMonthObj = (activeCfg.months || [])[currentMonthIndex];
+      const currentMonthName = currentMonthObj ? (currentMonthObj.name || currentMonthObj.tamilName) : `Month ${currentMonthIndex + 1}`;
+
+      const [summary, setSummary] = useState(null);
+      const [customers, setCustomers] = useState([]);
+      const [selectedPlan, setSelectedPlan] = useState('All');
+      const [isLoading, setIsLoading] = useState(true);
+
+      const isOverall = !version || version === 'Overall';
+      const displayVersionName = isOverall ? 'Overall All-JV' : version.replace('_', ' ');
+
+      useEffect(() => {
+        setIsLoading(true);
+        const fetchVer = (version && version !== 'Overall') ? version : 'JV_1.0';
+        Promise.all([
+          fetch(`/api/accounts/master-balance-sheet?version=${version || 'Overall'}&monthIndex=${currentMonthIndex}&_ts=${Date.now()}`).then(r => r.json()),
+          fetch(`/api/customers?version=${fetchVer}&referral=All&_ts=${Date.now()}`).then(r => r.json())
+        ])
+          .then(([sumRes, custRes]) => {
+            if (sumRes.success) setSummary(sumRes.summary);
+            if (custRes.success && Array.isArray(custRes.customers)) setCustomers(custRes.customers);
+          })
+          .catch(e => console.error("Error loading current month overview:", e))
+          .finally(() => setIsLoading(false));
+      }, [version, currentMonthIndex]);
+
+      if (isLoading || !summary) {
+        return <div style={{ textAlign: 'center', padding: '40px' }}>Loading {currentMonthName} Overview ({displayVersionName})...</div>;
+      }
+
+      const openingBalance = (summary.partnerBalances || []).reduce((acc, p) => acc + (p.openingBalance || 0), 0);
+      const collectionsCR = summary.collectionsCR || 0;
+      const disbursalsDR = summary.disbursalsDR || 0;
+      const totalTransfersIn = (summary.partnerBalances || []).reduce((acc, p) => acc + (p.transfersIn || 0), 0);
+      const totalTransfersOut = (summary.partnerBalances || []).reduce((acc, p) => acc + (p.transfersOut || 0), 0);
+      const totalCustCount = customers.length;
+
+      // Classify Paid vs Pending for current month using existing priority logic
+      let dynamicPendingCustomers = [];
+      let dynamicPaidCustomers = [];
+      customers.forEach(c => {
+        const cfg = configs[c.version] || configs['JV_1.0'] || configs['JV_3.0'] || {};
+        let oldestPendingMonthIndex = null;
+        let oldestPendingMonthName = '';
+        let totalRelevantDue = 0;
+
+        for (let i = 0; i <= currentMonthIndex; i++) {
+          const p = c.payments && c.payments[i];
+          if (!p || !p.isPaid) {
+            if (oldestPendingMonthIndex === null) {
+              oldestPendingMonthIndex = i;
+              const mObj = cfg.months && cfg.months[i];
+              oldestPendingMonthName = mObj ? (mObj.name || mObj.tamilName) : `Month ${i + 1}`;
+            }
+            const sch = (cfg.schemes && cfg.schemes[c.schemeType]) || (cfg.schemes && Object.values(cfg.schemes)[0]) || { basePayable: parseInt(c.schemeType) || 1000 };
+            const payable = (sch.monthlyPayable && sch.monthlyPayable[i]) || sch.basePayable || parseInt(c.schemeType);
+            totalRelevantDue += payable;
+          }
+        }
+
+        if (oldestPendingMonthIndex !== null) {
+          dynamicPendingCustomers.push({
+            ...c,
+            oldestPendingMonthIndex,
+            oldestPendingMonthName,
+            totalRelevantDue
+          });
+        } else {
+          dynamicPaidCustomers.push(c);
+        }
+      });
+
+      dynamicPendingCustomers.sort((a, b) => a.oldestPendingMonthIndex - b.oldestPendingMonthIndex);
+
+      const filteredPendingCustomers = selectedPlan === 'All'
+        ? dynamicPendingCustomers
+        : dynamicPendingCustomers.filter(c => String(c.schemeType) === String(selectedPlan));
+
+      const filteredPaidCustomers = selectedPlan === 'All'
+        ? dynamicPaidCustomers
+        : dynamicPaidCustomers.filter(c => String(c.schemeType) === String(selectedPlan));
+
+      const { total, schemeCounts } = getCustomerCountsByScheme(customers);
+      const isTotalActive = selectedPlan === 'All';
+
+      return (
+        <div className="fade-in">
+          {/* Header */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '22px' }}>
+            <div>
+              <h2 style={{ fontSize: '24px', fontWeight: '900', color: '#0b1f3a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>🗓️</span>
+                <span>Current Month Overview: {currentMonthName} ({displayVersionName})</span>
+              </h2>
+              <p style={{ fontSize: '13px', color: '#64748b' }}>
+                Current month transactions and member collections only (October–September chit-fund cycle). Previous month closing balance is carried forward separately.
+              </p>
+            </div>
+          </div>
+
+          {/* Current Month KPI Grid */}
+          <div className="tally-card">
+            <div className="tally-stats-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}>
+              <div className="tally-stat-box">
+                <h4>🟢 Collections (CR) • {currentMonthName}</h4>
+                <div className="amount">Rs. {collectionsCR.toLocaleString('en-IN')}</div>
+                <small style={{ color: '#dcfce7' }}>Current month collections only</small>
+              </div>
+
+              <div className="tally-stat-box">
+                <h4>🔴 Payouts (DR) • {currentMonthName}</h4>
+                <div className="amount">Rs. {disbursalsDR.toLocaleString('en-IN')}</div>
+                <small style={{ color: '#fecaca' }}>Current month payouts only</small>
+              </div>
+
+              <div className="tally-stat-box">
+                <h4>💼 Prev Month Carry Forward</h4>
+                <div className="amount" style={{ color: openingBalance >= 0 ? '#86efac' : '#fca5a5' }}>
+                  Rs. {openingBalance.toLocaleString('en-IN')}
+                </div>
+                <small style={{ color: '#e0f2fe' }}>Brought forward closing balance</small>
+              </div>
+
+              <div className="tally-stat-box">
+                <h4>👥 Total Members</h4>
+                <div className="amount" style={{ fontSize: '22px' }}>
+                  {totalCustCount} Customers
+                </div>
+                <small style={{ color: '#fef08a' }}>Across all 5 referral partners</small>
+              </div>
+
+              <div className="tally-stat-box">
+                <h4>🔄 Inter-Partner Transfers</h4>
+                <div className="amount" style={{ fontSize: '18px', color: '#fed7aa' }}>
+                  +Rs. {totalTransfersIn.toLocaleString('en-IN')} / -Rs. {totalTransfersOut.toLocaleString('en-IN')}
+                </div>
+                <small style={{ color: '#fef3c7' }}>Received / Sent in {currentMonthName}</small>
+              </div>
+            </div>
+          </div>
+
+          {/* Dynamic Customer Counts Breakdown with clickable filters */}
+          {customers.length > 0 && (
+            <div className="admin-card" style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', marginBottom: '22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <h3 className="admin-title" style={{ fontSize: '15px', margin: 0 }}>📊 Customer Counts ({currentMonthName})</h3>
+                {selectedPlan !== 'All' && (
+                  <span style={{ fontSize: '12px', background: '#dbeafe', color: '#1e40af', padding: '3px 10px', borderRadius: '12px', fontWeight: '800' }}>
+                    Filtered by: Rs. {selectedPlan} Plan
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', marginTop: '10px' }}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedPlan('All')}
+                  style={{
+                    background: isTotalActive ? '#0b1f3a' : '#ffffff',
+                    color: isTotalActive ? '#ffffff' : '#0b1f3a',
+                    padding: '10px 16px',
+                    borderRadius: '8px',
+                    border: isTotalActive ? '2px solid #2563eb' : '1px solid #cbd5e1',
+                    boxShadow: isTotalActive ? '0 0 0 3px rgba(37, 99, 235, 0.25)' : 'none',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center'
+                  }}
+                >
+                  <span style={{ fontSize: '11px', textTransform: 'uppercase', color: isTotalActive ? '#cbd5e1' : '#64748b', fontWeight: '700' }}>Total Members: </span>
+                  <strong style={{ color: isTotalActive ? '#fef08a' : '#0b1f3a', fontSize: '18px', marginLeft: '6px' }}>{total}</strong>
+                </div>
+                {Object.entries(schemeCounts).map(([planName, count]) => {
+                  const planKey = planName.replace(/[^0-9]/g, '');
+                  const isPlanActive = selectedPlan === planKey;
+                  return (
+                    <div
+                      key={planName}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedPlan(planKey)}
+                      style={{
+                        background: isPlanActive ? '#0b1f3a' : '#ffffff',
+                        color: isPlanActive ? '#ffffff' : '#0b1f3a',
+                        border: isPlanActive ? '2px solid #2563eb' : '1px solid #cbd5e1',
+                        boxShadow: isPlanActive ? '0 0 0 3px rgba(37, 99, 235, 0.25)' : 'none',
+                        padding: '10px 16px',
+                        borderRadius: '8px',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center'
+                      }}
+                    >
+                      <span style={{ fontSize: '11px', color: isPlanActive ? '#cbd5e1' : '#475569', fontWeight: '700' }}>{planName}: </span>
+                      <strong style={{ color: isPlanActive ? '#fef08a' : '#0b1f3a', fontSize: '18px', marginLeft: '6px' }}>{count}</strong>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Partner Standings Table for Current Month */}
+          <div className="admin-card">
+            <h3 className="admin-title">👥 Partner Financial Standings • {currentMonthName} ({displayVersionName})</h3>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="ledger-table">
+                <thead>
+                  <tr>
+                    <th>Referral Partner</th>
+                    <th>Total Customers</th>
+                    <th>Prev Month Carry Forward</th>
+                    <th>Collections (CR)</th>
+                    <th>Payouts (DR)</th>
+                    <th>Transfers In</th>
+                    <th>Transfers Out</th>
+                    <th>Current Closing Balance</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(summary.partnerBalances || []).map(p => (
+                    <tr key={p.referral}>
+                      <td style={{ fontWeight: '800', color: '#0b1f3a', fontSize: '15px' }}>👤 {p.referral}</td>
+                      <td style={{ fontWeight: '700' }}>{customers.filter(c => c.referral === p.referral).length}</td>
+                      <td style={{ color: '#0284c7', fontWeight: '800' }}>Rs. {(p.openingBalance || 0).toLocaleString('en-IN')}</td>
+                      <td style={{ color: '#15803d', fontWeight: '800' }}>Rs. {(p.collectionsCR || 0).toLocaleString('en-IN')}</td>
+                      <td style={{ color: '#b91c1c', fontWeight: '800' }}>Rs. {(p.disbursalsDR || 0).toLocaleString('en-IN')}</td>
+                      <td style={{ color: '#0284c7' }}>Rs. {(p.transfersIn || 0).toLocaleString('en-IN')}</td>
+                      <td style={{ color: '#d97706' }}>Rs. {(p.transfersOut || 0).toLocaleString('en-IN')}</td>
+                      <td style={{ fontWeight: '900', color: (p.closingBalance || 0) >= 0 ? '#15803d' : '#b91c1c' }}>
+                        Rs. {(p.closingBalance || 0).toLocaleString('en-IN')}
+                      </td>
+                      <td>
+                        <span style={{
+                          background: (p.closingBalance || 0) >= 0 ? '#f0fdf4' : '#fef2f2',
+                          color: (p.closingBalance || 0) >= 0 ? '#15803d' : '#b91c1c',
+                          padding: '4px 10px',
+                          borderRadius: '12px',
+                          fontWeight: '800',
+                          fontSize: '12px'
+                        }}>
+                          {(p.closingBalance || 0) >= 0 ? '✓ Surplus' : '📉 Deficit'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Section 1: Unpaid / Pending Customers List */}
+          <div className="admin-card" style={{ background: '#fff7ed', borderColor: '#fed7aa', borderLeft: '4px solid #dc2626' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '14px' }}>
+              <h3 style={{ margin: 0, color: '#c2410c', fontWeight: '900', fontSize: '18px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>🔴</span>
+                <span>Pending / Unpaid Customers ({filteredPendingCustomers.length}{selectedPlan !== 'All' ? ` — Rs. ${selectedPlan} Plan` : ''})</span>
+              </h3>
+              {selectedPlan !== 'All' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedPlan('All')}
+                  style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '6px', background: '#ffffff', border: '1px solid #fed7aa', color: '#c2410c', cursor: 'pointer', fontWeight: '700' }}
+                >
+                  ✕ Reset to All Plans
+                </button>
+              )}
+            </div>
+
+            {filteredPendingCustomers.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '24px', color: '#15803d', background: '#f0fdf4', borderRadius: '8px', fontSize: '13px', fontWeight: '700' }}>
+                🎉 Great! All members {selectedPlan !== 'All' ? `in Rs. ${selectedPlan} Plan` : ''} have paid up to {currentMonthName}.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="ledger-table" style={{ background: '#ffffff' }}>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Customer ID</th>
+                      <th>Customer Name</th>
+                      <th>Version & Plan</th>
+                      <th>Total Paid</th>
+                      <th>Referral</th>
+                      <th>Pending Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPendingCustomers.map((c, i) => (
+                      <tr key={c.id}>
+                        <td>{i + 1}</td>
+                        <td><span style={{ fontFamily: 'monospace', fontWeight: '800', color: '#0b1f3a', fontSize: '11px', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px' }}>{c.shortCustomerId || c.mainCustomerId || c.id}</span></td>
+                        <td style={{ fontWeight: '800', color: '#0b1f3a' }}>👤 {c.name}</td>
+                        <td>{c.version} — Rs.{c.schemeType}</td>
+                        <td style={{ fontVariantNumeric: 'tabular-nums', fontWeight: '800', color: '#15803d' }}>Rs. {calculateCustomerTotalPaid(c, configs).toLocaleString('en-IN')}</td>
+                        <td style={{ color: '#475569', fontWeight: '800' }}>{c.referral && c.referral !== c.name ? c.referral : (c.referral === c.name ? c.referral : '-')}</td>
+                        <td style={{ color: '#b91c1c', fontWeight: '800' }}>
+                          {c.oldestPendingMonthName.split(' ')[0].slice(0, 3)} (Rs. {c.totalRelevantDue.toLocaleString('en-IN')} Due)
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Section 2: Paid Customers List */}
+          <div className="admin-card" style={{ borderLeft: '4px solid #16a34a' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '14px' }}>
+              <h3 className="admin-title" style={{ margin: 0, fontSize: '16px', color: '#15803d', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>🟢</span>
+                <span>Paid Customers ({filteredPaidCustomers.length}{selectedPlan !== 'All' ? ` — Rs. ${selectedPlan} Plan` : ''})</span>
+              </h3>
+              {selectedPlan !== 'All' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedPlan('All')}
+                  style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '6px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#0b1f3a', cursor: 'pointer', fontWeight: '700' }}
+                >
+                  ✕ Reset to All Plans
+                </button>
+              )}
+            </div>
+
+            {filteredPaidCustomers.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '24px', color: '#64748b', background: '#f8fafc', borderRadius: '8px', fontSize: '13px' }}>
+                No paid customers found {selectedPlan !== 'All' ? `for Rs. ${selectedPlan} Plan` : ''}.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="ledger-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Customer ID</th>
+                      <th>Customer Name</th>
+                      <th>Version</th>
+                      <th>Plan</th>
+                      <th>Total Paid</th>
+                      <th>Paid Months</th>
+                      <th>Referral</th>
+                      <th>Auction Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPaidCustomers.map((c, i) => (
+                      <tr key={c.id}>
+                        <td>{i + 1}</td>
+                        <td><span style={{ fontFamily: 'monospace', fontWeight: '800', color: '#0b1f3a', fontSize: '11px', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px' }}>{c.shortCustomerId || c.mainCustomerId || c.id}</span></td>
+                        <td style={{ fontWeight: '800', color: '#0b1f3a' }}>👤 {c.name}</td>
+                        <td><span className="version-pill active" style={{ padding: '3px 10px', fontSize: '11px', whiteSpace: 'nowrap' }}>{c.version}</span></td>
+                        <td style={{ fontWeight: '700' }}>Rs. {c.schemeType}</td>
+                        <td style={{ fontVariantNumeric: 'tabular-nums', fontWeight: '800', color: '#15803d' }}>Rs. {calculateCustomerTotalPaid(c, configs).toLocaleString('en-IN')}</td>
+                        <td style={{ fontWeight: '700', color: '#15803d' }}>
+                          {(c.payments || []).filter(p => p && p.isPaid).length} / 12 Paid
+                        </td>
+                        <td style={{ color: '#475569', fontWeight: '800' }}>{c.referral && c.referral !== c.name ? c.referral : (c.referral === c.name ? c.referral : '-')}</td>
+                        <td>
+                          {c.withdrawal && c.withdrawal.isWithdrawn ? (
+                            <span style={{ background: '#dcfce7', color: '#166534', padding: '3px 8px', borderRadius: '4px', fontWeight: '700', fontSize: '11px' }}>
+                              Withdrawn ({c.withdrawal.withdrawDate || 'Yes'})
+                            </span>
+                          ) : (
+                            <span style={{ color: '#64748b', fontSize: '11px' }}>Not Withdrawn</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     // ==========================================
     // MASTER ADMIN OVERVIEW
     // ==========================================
@@ -1163,28 +1614,30 @@
     // MASTER ADMIN PARTNER INSPECTOR
     // ==========================================
     function MasterPartnerInspectorView({ configs, coreReferrals, version }) {
+      const defaultMonthIndex = getCurrentSchemeMonthIndex(version || 'JV_1.0');
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(defaultMonthIndex);
+      const activeCfg = (configs && (configs[version] || configs['JV_1.0'])) || window.CHIT_CONFIGS?.['JV_1.0'] || {};
+      const monthsList = activeCfg.months || [
+        { name: 'October 2026' }, { name: 'November 2026' }, { name: 'December 2026' },
+        { name: 'January 2027' }, { name: 'February 2027' }, { name: 'March 2027' },
+        { name: 'April 2027' }, { name: 'May 2027' }, { name: 'June 2027' },
+        { name: 'July 2027' }, { name: 'August 2027' }, { name: 'September 2027' }
+      ];
+      const selectedMonthObj = (activeCfg.months || [])[selectedMonthIndex];
+      const selectedMonthName = selectedMonthObj ? (selectedMonthObj.name || selectedMonthObj.tamilName) : `Month ${selectedMonthIndex + 1}`;
+
       const [selectedPartner, setSelectedPartner] = useState('Overall');
       const [selectedPlan, setSelectedPlan] = useState('All');
       const [analytics, setAnalytics] = useState(null);
       const [isLoading, setIsLoading] = useState(true);
 
       const fetchAnalytics = () => {
-        const cacheKey = `${selectedPartner}_${version}`;
-        window.jvPartnerCache = window.jvPartnerCache || {};
-        
-        if (window.jvPartnerCache[cacheKey]) {
-          setAnalytics(window.jvPartnerCache[cacheKey]);
-          setIsLoading(false);
-        } else {
-          setIsLoading(true);
-        }
-
+        setIsLoading(true);
         const queryVer = version ? `&version=${version}` : '';
-        fetch(`/api/master/partner-analytics?referral=${selectedPartner}${queryVer}`)
+        fetch(`/api/master/partner-analytics?referral=${selectedPartner}&monthIndex=${selectedMonthIndex}${queryVer}&_ts=${Date.now()}`)
           .then(res => res.json())
           .then(data => {
             if (data.success) {
-              window.jvPartnerCache[cacheKey] = data.analytics;
               setAnalytics(data.analytics);
             }
           })
@@ -1194,7 +1647,7 @@
 
       useEffect(() => {
         fetchAnalytics();
-      }, [selectedPartner, version]);
+      }, [selectedPartner, version, selectedMonthIndex]);
 
       useEffect(() => {
         setSelectedPlan('All');
@@ -1218,13 +1671,12 @@
       let dynamicPaidCustomers = [];
       if (analytics && analytics.customers) {
         analytics.customers.forEach(c => {
-          const currentMonthIndex = getCurrentSchemeMonthIndex(c.version || 'JV_1.0');
           const cfg = configs[c.version] || configs['JV_1.0'] || configs['JV_3.0'] || {};
           let oldestPendingMonthIndex = null;
           let oldestPendingMonthName = '';
           let totalRelevantDue = 0;
           
-          for (let i = 0; i <= currentMonthIndex; i++) {
+          for (let i = 0; i <= selectedMonthIndex; i++) {
             const p = c.payments && c.payments[i];
             if (!p || !p.isPaid) {
               if (oldestPendingMonthIndex === null) {
@@ -1263,47 +1715,80 @@
 
       return (
         <div className="fade-in">
-          {/* Partner Selector Header */}
-          <div className="master-inspector-header">
-            <strong style={{ color: '#0b1f3a', fontSize: '15px' }}>🔍 Inspect Person:</strong>
-            {partnerTabs.map(r => (
-              <button
-                key={r}
-                className={`tabbtn ${selectedPartner === r ? 'active' : ''}`}
-                style={{ fontSize: '14px', padding: '8px 18px' }}
-                onClick={() => setSelectedPartner(r)}
+          {/* Partner & Month Selector Header */}
+          <div className="master-inspector-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <strong style={{ color: '#0b1f3a', fontSize: '15px' }}>🔍 Inspect Person:</strong>
+              {partnerTabs.map(r => (
+                <button
+                  key={r}
+                  className={`tabbtn ${selectedPartner === r ? 'active' : ''}`}
+                  style={{ fontSize: '14px', padding: '8px 18px' }}
+                  onClick={() => {
+                    setAnalytics(null);
+                    setSelectedPartner(r);
+                  }}
+                >
+                  {r === 'Overall' ? '🌐 Overall (All)' : `👤 ${r}`}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#ffffff', padding: '6px 14px', borderRadius: '8px', border: '1.5px solid #cbd5e1' }}>
+              <span style={{ fontSize: '13px', fontWeight: '800', color: '#0b1f3a' }}>🗓️ Month:</span>
+              <select
+                value={selectedMonthIndex}
+                onChange={e => {
+                  setAnalytics(null);
+                  setSelectedMonthIndex(parseInt(e.target.value));
+                }}
+                style={{ border: 'none', background: 'transparent', fontWeight: '800', fontSize: '13px', color: '#0284c7', cursor: 'pointer', outline: 'none' }}
               >
-                {r === 'Overall' ? '🌐 Overall (All)' : `👤 ${r}`}
-              </button>
-            ))}
+                {monthsList.map((mObj, idx) => (
+                  <option key={idx} value={idx}>
+                    M{idx + 1} - {mObj.name || `Month ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {isLoading || !analytics ? (
-            <div style={{ textAlign: 'center', padding: '40px' }}>Loading {selectedPartner}'s Detailed File...</div>
+            <div style={{ textAlign: 'center', padding: '40px' }}>Loading {selectedPartner}'s Detailed File ({selectedMonthName})...</div>
           ) : (
             <div>
-              {/* Partner Overview Stats */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '22px' }}>
+              {/* Partner Overview Stats - Selected Month Data Only */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '22px' }}>
                 <div className="partner-card">
                   <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>
-                    {version && version !== 'Overall' ? `${version.replace('_', ' ')} Collections (CR)` : 'Overall Collections (CR)'}
+                    🟢 Collections (CR) • {selectedMonthName}
                   </div>
                   <div style={{ fontSize: '24px', fontWeight: '900', color: '#15803d', marginTop: '6px' }}>
-                    Rs. {analytics.overallCR.toLocaleString('en-IN')}
+                    Rs. {(analytics.currentMonthCR || 0).toLocaleString('en-IN')}
                   </div>
                   <small style={{ color: '#64748b' }}>
-                    {version && version !== 'Overall' ? `Collected under ${version.replace('_', ' ')}` : 'All JV Versions combined'}
+                    {selectedMonthName} collections only
                   </small>
                 </div>
 
                 <div className="partner-card">
                   <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>
-                    {version && version !== 'Overall' ? `${version.replace('_', ' ')} Payouts (DR)` : 'Overall Payouts (DR)'}
+                    🔴 Payouts (DR) • {selectedMonthName}
                   </div>
                   <div style={{ fontSize: '24px', fontWeight: '900', color: '#b91c1c', marginTop: '6px' }}>
-                    Rs. {analytics.overallDR.toLocaleString('en-IN')}
+                    Rs. {(analytics.currentMonthDR || 0).toLocaleString('en-IN')}
                   </div>
-                  <small style={{ color: '#64748b' }}>Disbursed by {selectedPartner}</small>
+                  <small style={{ color: '#64748b' }}>Disbursed in {selectedMonthName} by {selectedPartner}</small>
+                </div>
+
+                <div className="partner-card">
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>
+                    💼 Prev Month Carry Forward
+                  </div>
+                  <div style={{ fontSize: '24px', fontWeight: '900', color: (analytics.previousMonthCarryForward || 0) >= 0 ? '#0284c7' : '#b91c1c', marginTop: '6px' }}>
+                    Rs. {(analytics.previousMonthCarryForward || 0).toLocaleString('en-IN')}
+                  </div>
+                  <small style={{ color: '#64748b' }}>Carried forward closing balance</small>
                 </div>
 
                 <div className="partner-card">
@@ -1315,11 +1800,13 @@
                 </div>
 
                 <div className="partner-card">
-                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>Inter-Partner Transfers</div>
-                  <div style={{ fontSize: '18px', fontWeight: '900', color: '#d97706', marginTop: '6px' }}>
-                    +Rs. {analytics.transfers.totalReceived} / -Rs. {analytics.transfers.totalSent}
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>
+                    🔄 Inter-Partner Transfers • {selectedMonthName}
                   </div>
-                  <small style={{ color: '#64748b' }}>Received / Sent</small>
+                  <div style={{ fontSize: '18px', fontWeight: '900', color: '#d97706', marginTop: '6px' }}>
+                    +Rs. {(analytics.currentMonthTransfers?.totalReceived || 0).toLocaleString('en-IN')} / -Rs. {(analytics.currentMonthTransfers?.totalSent || 0).toLocaleString('en-IN')}
+                  </div>
+                  <small style={{ color: '#64748b' }}>Received / Sent in {selectedMonthName}</small>
                 </div>
               </div>
 
@@ -1953,15 +2440,10 @@
     // MASTER ADMIN: ACCOUNTS & BALANCE SHEET TALLY
     // ==========================================
     function MasterAccountsBalanceSheetView({ configs, coreReferrals, version }) {
-      const [selectedMonthIndex, setSelectedMonthIndex] = useState(0);
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(() => getCurrentSchemeMonthIndex(version || 'JV_1.0'));
       const [selectedVersion, setSelectedVersion] = useState(version || 'Overall');
-      
-      const cacheKey = `${selectedVersion}_${selectedMonthIndex}`;
-      window.jvMasterAccountsCache = window.jvMasterAccountsCache || {};
-      const cached = window.jvMasterAccountsCache[cacheKey];
-
-      const [summary, setSummary] = useState(cached || null);
-      const [isLoading, setIsLoading] = useState(!cached);
+      const [summary, setSummary] = useState(null);
+      const [isLoading, setIsLoading] = useState(true);
       const [isExportingPDF, setIsExportingPDF] = useState(false);
 
       const activeConfig = configs[selectedVersion] || configs['JV_1.0'] || configs['JV_3.0'] || {};
@@ -1971,22 +2453,13 @@
         { name: 'Month 9' }, { name: 'Month 10' }, { name: 'Month 11' }, { name: 'Month 12' }
       ];
 
-      const fetchMasterBalance = (force = false) => {
-        const key = `${selectedVersion}_${selectedMonthIndex}`;
-        if (!force && window.jvMasterAccountsCache && window.jvMasterAccountsCache[key]) {
-          setSummary(window.jvMasterAccountsCache[key]);
-          setIsLoading(false);
-          return;
-        }
-        if (!summary && !window.jvMasterAccountsCache[key]) {
-          setIsLoading(true);
-        }
-        fetch(`/api/accounts/master-balance-sheet?version=${selectedVersion}&monthIndex=${selectedMonthIndex}`)
+      const fetchMasterBalance = () => {
+        setIsLoading(true);
+        setSummary(null);
+        fetch(`/api/accounts/master-balance-sheet?version=${selectedVersion}&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`)
           .then(res => res.json())
           .then(data => {
             if (data.success) {
-              window.jvMasterAccountsCache = window.jvMasterAccountsCache || {};
-              window.jvMasterAccountsCache[key] = data.summary;
               setSummary(data.summary);
             }
           })
@@ -1995,13 +2468,7 @@
       };
 
       useEffect(() => {
-        const key = `${selectedVersion}_${selectedMonthIndex}`;
-        if (window.jvMasterAccountsCache && window.jvMasterAccountsCache[key]) {
-          setSummary(window.jvMasterAccountsCache[key]);
-          setIsLoading(false);
-        } else {
-          fetchMasterBalance();
-        }
+        fetchMasterBalance();
       }, [selectedVersion, selectedMonthIndex]);
 
       const handleDeleteTransfer = async (id) => {
@@ -2014,7 +2481,7 @@
         window.jvMasterAccountsCache = {};
         window.jvAdminCache = {};
         window.jvPartnerCache = {};
-        fetchMasterBalance(true);
+        fetchMasterBalance();
       };
 
       const displayVerName = selectedVersion === 'Overall' ? 'Overall All-JV' : selectedVersion.replace('_', ' ');
@@ -3125,10 +3592,11 @@
     // ==========================================
     function PartnerIndividualBalanceSheetView({ user, config, version, coreReferrals }) {
       const partnerName = user.referral || 'PLSSV';
-      const [selectedMonthIndex, setSelectedMonthIndex] = useState(0);
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(() => getCurrentSchemeMonthIndex(version || 'JV_1.0'));
       const [summary, setSummary] = useState(null);
       const [breakdown, setBreakdown] = useState(null);
       const [isLoading, setIsLoading] = useState(true);
+      const [isExportingPDF, setIsExportingPDF] = useState(false);
 
       // Form state for dual Credit / Debit entries
       const [entryType, setEntryType] = useState('DR'); // 'CR' (Receive) or 'DR' (Send)
@@ -3267,13 +3735,33 @@
 
               <button
                 type="button"
-                className="success"
-                onClick={() => {
-                  downloadPartnerBalanceSheetPDF(partnerName, version, monthLabel, myBalance, selectedMonthIndex);
+                className="primary"
+                disabled={isExportingPDF}
+                onClick={async () => {
+                  if (isExportingPDF) return;
+                  setIsExportingPDF(true);
+                  try {
+                    await downloadPartnerBalanceSheetPDF(partnerName, version, monthLabel, myBalance, selectedMonthIndex);
+                  } catch (e) {
+                    console.error("PDF generation failed:", e);
+                    alert("Error generating PDF. Please try again.");
+                  } finally {
+                    setIsExportingPDF(false);
+                  }
                 }}
-                style={{ padding: '9px 18px', fontSize: '13px', background: '#0b1f3a', color: '#ffffff' }}
+                style={{
+                  padding: '9px 18px',
+                  fontSize: '13px',
+                  background: '#0b1f3a',
+                  color: '#ffffff',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  cursor: isExportingPDF ? 'not-allowed' : 'pointer'
+                }}
               >
-                📄 Download Balance Sheet (PDF)
+                <span>{isExportingPDF ? '⏳' : '📄'}</span>
+                <span>{isExportingPDF ? 'Generating PDF...' : 'Download Balance Sheet (PDF)'}</span>
               </button>
             </div>
           </div>
@@ -3709,10 +4197,739 @@
       );
     }
 
+    // ==========================================
+    // 8. PLSSV PERSONAL COLLECTION & EXPENSE TRACKER
+    // ==========================================
+    function PLSSVPersonalTrackerView({ user, configs, version }) {
+      const activeCfg = (configs && (configs[version] || configs['JV_1.0'])) || window.CHIT_CONFIGS?.['JV_1.0'] || {};
+      const monthsList = activeCfg.months || [
+        { name: 'October (Oct)' }, { name: 'November (Nov)' }, { name: 'December (Dec)' },
+        { name: 'January (Jan)' }, { name: 'February (Feb)' }, { name: 'March (Mar)' },
+        { name: 'April (Apr)' }, { name: 'May (May)' }, { name: 'June (Jun)' },
+        { name: 'July (Jul)' }, { name: 'August (Aug)' }, { name: 'September (Sep)' }
+      ];
+
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(() => getCurrentSchemeMonthIndex(version || 'JV_1.0'));
+      const [collectionStats, setCollectionStats] = useState({ currentMonthCollection: 0, prevMonthBalance: 0 });
+      const [acEntries, setAcEntries] = useState([]);
+      const [expenseEntries, setExpenseEntries] = useState([]);
+      const [isLoading, setIsLoading] = useState(true);
+
+      // A/C Entry Form
+      const [acAmount, setAcAmount] = useState('');
+      const [acDate, setAcDate] = useState(new Date().toISOString().split('T')[0]);
+      const [isSubmittingAC, setIsSubmittingAC] = useState(false);
+
+      // Expense Entry Form
+      const [expenseAmount, setExpenseAmount] = useState('');
+      const [expenseReason, setExpenseReason] = useState('');
+      const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
+      const [isSubmittingExpense, setIsSubmittingExpense] = useState(false);
+
+      // Otherside of Inward Entry Form
+      const [othersideEntries, setOthersideEntries] = useState([]);
+      const [othersideAmount, setOthersideAmount] = useState('');
+      const [othersideReason, setOthersideReason] = useState('');
+      const [othersideDate, setOthersideDate] = useState(new Date().toISOString().split('T')[0]);
+      const [isSubmittingOtherside, setIsSubmittingOtherside] = useState(false);
+
+      const [msg, setMsg] = useState('');
+      const [err, setErr] = useState('');
+
+      const loadTrackerData = () => {
+        setIsLoading(true);
+        Promise.all([
+          fetch(`/api/accounts/summary?version=JV_1.0&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`).then(r => r.json()),
+          fetch(`/api/personal-tracker?user=PLSSV&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`).then(r => r.json())
+        ])
+          .then(([accRes, trackerRes]) => {
+            if (accRes.success && accRes.summary) {
+              const p = (accRes.summary.partnerBalances || []).find(pb => pb.referral === 'PLSSV');
+              setCollectionStats({
+                prevMonthBalance: p ? (p.openingBalance || 0) : 0,
+                currentMonthCollection: p ? (p.collectionsCR || 0) : 0
+              });
+            }
+            if (trackerRes.success && Array.isArray(trackerRes.entries)) {
+              setAcEntries(trackerRes.entries.filter(e => e.type === 'AC'));
+              setExpenseEntries(trackerRes.entries.filter(e => e.type === 'EXPENSE'));
+              setOthersideEntries(trackerRes.entries.filter(e => e.type === 'OTHERSIDE_INWARD'));
+            }
+          })
+          .catch(e => console.error("Error loading PLSSV tracker:", e))
+          .finally(() => setIsLoading(false));
+      };
+
+      useEffect(() => {
+        loadTrackerData();
+      }, [selectedMonthIndex]);
+
+      const handleAddAC = async (e) => {
+        e.preventDefault();
+        setMsg('');
+        setErr('');
+        const val = parseFloat(acAmount);
+        if (isNaN(val) || val <= 0) {
+          setErr('Please enter a valid amount for A/C entry.');
+          return;
+        }
+
+        setIsSubmittingAC(true);
+        try {
+          const res = await fetch('/api/personal-tracker', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user: 'PLSSV',
+              type: 'AC',
+              monthIndex: selectedMonthIndex,
+              amount: val,
+              date: acDate
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            setAcAmount('');
+            setMsg('A/C entry saved successfully!');
+            loadTrackerData();
+            setTimeout(() => setMsg(''), 3000);
+          } else {
+            setErr(data.message || 'Failed to save entry');
+          }
+        } catch (err) {
+          setErr('Error saving entry');
+        } finally {
+          setIsSubmittingAC(false);
+        }
+      };
+
+      const handleDeleteAC = async (id, amount) => {
+        if (!confirm(`Delete this A/C entry of Rs. ${amount.toLocaleString('en-IN')}?`)) return;
+        try {
+          await fetch('/api/personal-tracker', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+          });
+          loadTrackerData();
+        } catch (e) {
+          alert('Error deleting entry');
+        }
+      };
+
+      const handleAddExpense = async (e) => {
+        e.preventDefault();
+        setMsg('');
+        setErr('');
+        const val = parseFloat(expenseAmount);
+        if (isNaN(val) || val <= 0) {
+          setErr('Please enter a valid amount for expense.');
+          return;
+        }
+        if (!expenseReason.trim()) {
+          setErr('Please enter a reason for this expense.');
+          return;
+        }
+
+        setIsSubmittingExpense(true);
+        try {
+          const res = await fetch('/api/personal-tracker', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user: 'PLSSV',
+              type: 'EXPENSE',
+              monthIndex: selectedMonthIndex,
+              amount: val,
+              reason: expenseReason.trim(),
+              date: expenseDate
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            setExpenseAmount('');
+            setExpenseReason('');
+            setMsg('Expense entry saved successfully!');
+            loadTrackerData();
+            setTimeout(() => setMsg(''), 3000);
+          } else {
+            setErr(data.message || 'Failed to save expense');
+          }
+        } catch (err) {
+          setErr('Error saving expense');
+        } finally {
+          setIsSubmittingExpense(false);
+        }
+      };
+
+      const handleDeleteExpense = async (id, reason, amount) => {
+        if (!confirm(`Delete expense "${reason}" of Rs. ${amount.toLocaleString('en-IN')}?`)) return;
+        try {
+          await fetch('/api/personal-tracker', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+          });
+          loadTrackerData();
+        } catch (e) {
+          alert('Error deleting expense');
+        }
+      };
+
+      const handleAddOtherside = async (e) => {
+        e.preventDefault();
+        setMsg('');
+        setErr('');
+        const val = parseFloat(othersideAmount);
+        if (isNaN(val) || val <= 0) {
+          setErr('Please enter a valid amount for Otherside of Inward.');
+          return;
+        }
+        if (!othersideReason.trim()) {
+          setErr('Please enter a reason or description for Otherside of Inward.');
+          return;
+        }
+
+        setIsSubmittingOtherside(true);
+        try {
+          const res = await fetch('/api/personal-tracker', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user: 'PLSSV',
+              type: 'OTHERSIDE_INWARD',
+              monthIndex: selectedMonthIndex,
+              amount: val,
+              reason: othersideReason.trim(),
+              date: othersideDate
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            setOthersideAmount('');
+            setOthersideReason('');
+            setMsg('Otherside of Inward entry saved successfully!');
+            loadTrackerData();
+            setTimeout(() => setMsg(''), 3000);
+          } else {
+            setErr(data.message || 'Failed to save Otherside of Inward entry');
+          }
+        } catch (err) {
+          setErr('Error saving entry');
+        } finally {
+          setIsSubmittingOtherside(false);
+        }
+      };
+
+      const handleDeleteOtherside = async (id, reason, amount) => {
+        if (!confirm(`Delete Otherside of Inward "${reason}" of Rs. ${amount.toLocaleString('en-IN')}?`)) return;
+        try {
+          await fetch('/api/personal-tracker', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+          });
+          loadTrackerData();
+        } catch (e) {
+          alert('Error deleting entry');
+        }
+      };
+
+      const currentMonthName = monthsList[selectedMonthIndex]?.name || `Month ${selectedMonthIndex + 1}`;
+      const prevMonthBalance = collectionStats.prevMonthBalance || 0;
+      const currentMonthCollection = collectionStats.currentMonthCollection || 0;
+      const availableAmount = prevMonthBalance + currentMonthCollection;
+
+      const totalAC = acEntries.reduce((sum, e) => sum + (e.amount || 0), 0);
+      const remainingAfterAC = availableAmount - totalAC;
+
+      const totalExpenses = expenseEntries.reduce((sum, e) => sum + (e.amount || 0), 0);
+      const remainingBalance = availableAmount - totalAC - totalExpenses;
+      const isSurplus = remainingBalance >= 0;
+
+      const totalOthersideInward = othersideEntries.reduce((sum, e) => sum + (e.amount || 0), 0);
+      const netFundsAvailable = availableAmount + totalOthersideInward;
+      const netFinalStanding = netFundsAvailable - totalAC - totalExpenses;
+      const isNetSurplus = netFinalStanding >= 0;
+
+      return (
+        <div className="fade-in">
+          {/* Header & Month Selector */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px', marginBottom: '22px' }}>
+            <div>
+              <h2 style={{ fontSize: '24px', fontWeight: '900', color: '#0b1f3a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>💼</span>
+                <span>PLSSV Personal Collection &amp; Expense Tracker</span>
+              </h2>
+              <p style={{ fontSize: '13px', color: '#64748b' }}>
+                Private personal account &amp; expense management for PLSSV. Separate from chit-fund CR/DR accounting.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#ffffff', padding: '6px 14px', borderRadius: '10px', border: '1.5px solid #cbd5e1' }}>
+              <span style={{ fontSize: '13px', fontWeight: '800', color: '#0b1f3a' }}>Month:</span>
+              <select
+                value={selectedMonthIndex}
+                onChange={e => setSelectedMonthIndex(parseInt(e.target.value))}
+                style={{ border: 'none', background: 'transparent', fontWeight: '800', fontSize: '13px', color: '#7c3aed', cursor: 'pointer', outline: 'none' }}
+              >
+                {monthsList.map((mObj, idx) => (
+                  <option key={idx} value={idx}>
+                    M{idx + 1} - {mObj.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {msg && (
+            <div style={{ padding: '10px 16px', background: '#dcfce7', color: '#15803d', borderRadius: '8px', marginBottom: '16px', fontWeight: '700', fontSize: '13px' }}>
+              ✓ {msg}
+            </div>
+          )}
+          {err && (
+            <div style={{ padding: '10px 16px', background: '#fee2e2', color: '#b91c1c', borderRadius: '8px', marginBottom: '16px', fontWeight: '700', fontSize: '13px' }}>
+              ⚠️ {err}
+            </div>
+          )}
+
+          {/* Section A: Monthly Collection Overview Card */}
+          <div className="admin-card" style={{ marginBottom: '22px', borderLeft: '4px solid #0284c7' }}>
+            <h3 className="admin-title" style={{ fontSize: '16px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '8px', margin: '0 0 14px 0' }}>
+              <span>📥</span>
+              <span>A. Monthly Collection Overview ({currentMonthName})</span>
+            </h3>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px' }}>
+              <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>Current Month</div>
+                <div style={{ fontSize: '20px', fontWeight: '900', color: '#0b1f3a', marginTop: '4px' }}>{currentMonthName}</div>
+                <small style={{ color: '#64748b' }}>Chit Scheme Month {selectedMonthIndex + 1}</small>
+              </div>
+
+              <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>Previous Month Balance / Carry Forward</div>
+                <div style={{ fontSize: '22px', fontWeight: '900', color: prevMonthBalance >= 0 ? '#0284c7' : '#b91c1c', marginTop: '4px' }}>
+                  Rs. {prevMonthBalance.toLocaleString('en-IN')}
+                </div>
+                <small style={{ color: '#64748b' }}>Carried forward closing balance</small>
+              </div>
+
+              <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>Current Month Collection Amount</div>
+                <div style={{ fontSize: '22px', fontWeight: '900', color: '#15803d', marginTop: '4px' }}>
+                  Rs. {currentMonthCollection.toLocaleString('en-IN')}
+                </div>
+                <small style={{ color: '#64748b' }}>PLSSV member collections in {currentMonthName}</small>
+              </div>
+
+              <div style={{ background: '#0b1f3a', color: '#ffffff', padding: '16px', borderRadius: '10px' }}>
+                <div style={{ fontSize: '11px', fontWeight: '700', color: '#94a3b8', textTransform: 'uppercase' }}>Total Available Amount</div>
+                <div style={{ fontSize: '24px', fontWeight: '900', color: '#fef08a', marginTop: '4px' }}>
+                  Rs. {availableAmount.toLocaleString('en-IN')}
+                </div>
+                <small style={{ color: '#cbd5e1' }}>Carry Forward + Collection</small>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '22px', marginBottom: '22px' }}>
+            {/* Section B: A/C Entry */}
+            <div className="admin-card" style={{ borderLeft: '4px solid #7c3aed' }}>
+              <h3 className="admin-title" style={{ fontSize: '16px', color: '#7c3aed', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>🏦</span>
+                <span>B. A/C Entry ({currentMonthName})</span>
+              </h3>
+
+              <form onSubmit={handleAddAC} style={{ display: 'flex', flexDirection: 'column', gap: '12px', background: '#f5f3ff', padding: '14px', borderRadius: '8px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1', minWidth: '140px' }}>
+                    <label style={{ fontSize: '12px', fontWeight: '700', color: '#4c1d95', display: 'block', marginBottom: '4px' }}>Amount (Rs.):</label>
+                    <input
+                      type="number"
+                      placeholder="e.g. 5000"
+                      value={acAmount}
+                      onChange={e => setAcAmount(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #c4b5fd', fontSize: '14px', fontWeight: '700' }}
+                      required
+                    />
+                  </div>
+                  <div style={{ width: '140px' }}>
+                    <label style={{ fontSize: '12px', fontWeight: '700', color: '#4c1d95', display: 'block', marginBottom: '4px' }}>Date:</label>
+                    <input
+                      type="date"
+                      value={acDate}
+                      onChange={e => setAcDate(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #c4b5fd', fontSize: '13px' }}
+                      required
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={isSubmittingAC}
+                  style={{
+                    background: '#7c3aed',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    cursor: isSubmittingAC ? 'not-allowed' : 'pointer',
+                    fontWeight: '800',
+                    fontSize: '13px'
+                  }}
+                >
+                  {isSubmittingAC ? 'Saving...' : '➕ Add A/C Entry'}
+                </button>
+              </form>
+
+              {/* A/C Entries Table */}
+              <div style={{ overflowX: 'auto' }}>
+                <table className="ledger-table" style={{ fontSize: '12px' }}>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Date</th>
+                      <th style={{ textAlign: 'right' }}>Amount</th>
+                      <th style={{ textAlign: 'center' }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {acEntries.length === 0 ? (
+                      <tr>
+                        <td colSpan="4" style={{ textAlign: 'center', color: '#94a3b8', padding: '16px' }}>No A/C entries for {currentMonthName}</td>
+                      </tr>
+                    ) : (
+                      acEntries.map((entry, idx) => (
+                        <tr key={entry.id}>
+                          <td>{idx + 1}</td>
+                          <td>{entry.date}</td>
+                          <td style={{ textAlign: 'right', fontWeight: '800', color: '#7c3aed' }}>Rs. {entry.amount.toLocaleString('en-IN')}</td>
+                          <td style={{ textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAC(entry.id, entry.amount)}
+                              style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', fontSize: '14px' }}
+                              title="Delete entry"
+                            >
+                              🗑️
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  {acEntries.length > 0 && (
+                    <tfoot>
+                      <tr style={{ background: '#f5f3ff', fontWeight: '900' }}>
+                        <td colSpan="2">Total A/C Entries</td>
+                        <td style={{ textAlign: 'right', color: '#7c3aed' }}>Rs. {totalAC.toLocaleString('en-IN')}</td>
+                        <td></td>
+                      </tr>
+                      <tr style={{ background: '#ede9fe', fontWeight: '800', fontSize: '11px' }}>
+                        <td colSpan="2">Remaining After A/C</td>
+                        <td style={{ textAlign: 'right', color: remainingAfterAC >= 0 ? '#15803d' : '#b91c1c' }}>
+                          Rs. {remainingAfterAC.toLocaleString('en-IN')}
+                        </td>
+                        <td></td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            </div>
+
+            {/* Section C: My Expenses */}
+            <div className="admin-card" style={{ borderLeft: '4px solid #ea580c' }}>
+              <h3 className="admin-title" style={{ fontSize: '16px', color: '#ea580c', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>💸</span>
+                <span>C. My Expenses ({currentMonthName})</span>
+              </h3>
+
+              <form onSubmit={handleAddExpense} style={{ display: 'flex', flexDirection: 'column', gap: '12px', background: '#fff7ed', padding: '14px', borderRadius: '8px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1', minWidth: '130px' }}>
+                    <label style={{ fontSize: '12px', fontWeight: '700', color: '#9a3412', display: 'block', marginBottom: '4px' }}>Amount (Rs.):</label>
+                    <input
+                      type="number"
+                      placeholder="e.g. 1500"
+                      value={expenseAmount}
+                      onChange={e => setExpenseAmount(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #fed7aa', fontSize: '14px', fontWeight: '700' }}
+                      required
+                    />
+                  </div>
+                  <div style={{ flex: '1.5', minWidth: '160px' }}>
+                    <label style={{ fontSize: '12px', fontWeight: '700', color: '#9a3412', display: 'block', marginBottom: '4px' }}>Reason / Purpose:</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Fuel, Printing, Travel"
+                      value={expenseReason}
+                      onChange={e => setExpenseReason(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #fed7aa', fontSize: '13px' }}
+                      required
+                    />
+                  </div>
+                  <div style={{ width: '140px' }}>
+                    <label style={{ fontSize: '12px', fontWeight: '700', color: '#9a3412', display: 'block', marginBottom: '4px' }}>Date:</label>
+                    <input
+                      type="date"
+                      value={expenseDate}
+                      onChange={e => setExpenseDate(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #fed7aa', fontSize: '13px' }}
+                      required
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={isSubmittingExpense}
+                  style={{
+                    background: '#ea580c',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    cursor: isSubmittingExpense ? 'not-allowed' : 'pointer',
+                    fontWeight: '800',
+                    fontSize: '13px'
+                  }}
+                >
+                  {isSubmittingExpense ? 'Saving...' : '➕ Add Expense'}
+                </button>
+              </form>
+
+              {/* Expenses Table */}
+              <div style={{ overflowX: 'auto' }}>
+                <table className="ledger-table" style={{ fontSize: '12px' }}>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Date</th>
+                      <th>Reason</th>
+                      <th style={{ textAlign: 'right' }}>Amount</th>
+                      <th style={{ textAlign: 'center' }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {expenseEntries.length === 0 ? (
+                      <tr>
+                        <td colSpan="5" style={{ textAlign: 'center', color: '#94a3b8', padding: '16px' }}>No expense records for {currentMonthName}</td>
+                      </tr>
+                    ) : (
+                      expenseEntries.map((exp, idx) => (
+                        <tr key={exp.id}>
+                          <td>{idx + 1}</td>
+                          <td>{exp.date}</td>
+                          <td style={{ fontWeight: '700', color: '#0b1f3a' }}>{exp.reason}</td>
+                          <td style={{ textAlign: 'right', fontWeight: '800', color: '#b91c1c' }}>Rs. {exp.amount.toLocaleString('en-IN')}</td>
+                          <td style={{ textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteExpense(exp.id, exp.reason, exp.amount)}
+                              style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', fontSize: '14px' }}
+                              title="Delete expense"
+                            >
+                              🗑️
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  {expenseEntries.length > 0 && (
+                    <tfoot>
+                      <tr style={{ background: '#fff7ed', fontWeight: '900' }}>
+                        <td colSpan="3">Total My Expenses</td>
+                        <td style={{ textAlign: 'right', color: '#b91c1c' }}>Rs. {totalExpenses.toLocaleString('en-IN')}</td>
+                        <td></td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            </div>
+          </div>
+
+          {/* Section: Otherside of Inward */}
+          <div className="admin-card" style={{ borderLeft: '4px solid #059669', marginBottom: '22px' }}>
+            <h3 className="admin-title" style={{ fontSize: '16px', color: '#059669', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span>📥</span>
+              <span>Otherside of Inward ({currentMonthName})</span>
+            </h3>
+
+            <form onSubmit={handleAddOtherside} style={{ display: 'flex', flexDirection: 'column', gap: '12px', background: '#ecfdf5', padding: '14px', borderRadius: '8px', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ flex: '1', minWidth: '130px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: '700', color: '#065f46', display: 'block', marginBottom: '4px' }}>Amount (Rs.):</label>
+                  <input
+                    type="number"
+                    placeholder="e.g. 5000"
+                    value={othersideAmount}
+                    onChange={e => setOthersideAmount(e.target.value)}
+                    style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #a7f3d0', fontSize: '14px', fontWeight: '700' }}
+                    required
+                  />
+                </div>
+                <div style={{ flex: '1.5', minWidth: '160px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: '700', color: '#065f46', display: 'block', marginBottom: '4px' }}>Reason / Source:</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Outside Receipt, External Payment"
+                    value={othersideReason}
+                    onChange={e => setOthersideReason(e.target.value)}
+                    style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #a7f3d0', fontSize: '13px' }}
+                    required
+                  />
+                </div>
+                <div style={{ width: '140px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: '700', color: '#065f46', display: 'block', marginBottom: '4px' }}>Date:</label>
+                  <input
+                    type="date"
+                    value={othersideDate}
+                    onChange={e => setOthersideDate(e.target.value)}
+                    style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #a7f3d0', fontSize: '13px' }}
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={isSubmittingOtherside}
+                style={{ background: '#059669', color: '#ffffff', padding: '10px 16px', borderRadius: '6px', border: 'none', fontWeight: '800', cursor: 'pointer', alignSelf: 'flex-start' }}
+              >
+                {isSubmittingOtherside ? 'Saving...' : '+ Add Otherside of Inward'}
+              </button>
+            </form>
+
+            {/* Otherside Entries Table */}
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                <thead>
+                  <tr style={{ background: '#ecfdf5', borderBottom: '2px solid #a7f3d0' }}>
+                    <th style={{ textAlign: 'left', padding: '8px', width: '120px' }}>Date</th>
+                    <th style={{ textAlign: 'left', padding: '8px' }}>Reason / Source</th>
+                    <th style={{ textAlign: 'right', padding: '8px', width: '120px' }}>Amount (Rs.)</th>
+                    <th style={{ textAlign: 'center', padding: '8px', width: '60px' }}>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {othersideEntries.length === 0 ? (
+                    <tr>
+                      <td colSpan="4" style={{ textAlign: 'center', padding: '16px', color: '#94a3b8' }}>
+                        No Otherside of Inward entries recorded for {currentMonthName}.
+                      </td>
+                    </tr>
+                  ) : (
+                    othersideEntries.map(entry => (
+                      <tr key={entry.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: '8px', color: '#64748b' }}>{entry.date}</td>
+                        <td style={{ padding: '8px', fontWeight: '700', color: '#0b1f3a' }}>{entry.reason}</td>
+                        <td style={{ padding: '8px', textAlign: 'right', fontWeight: '800', color: '#059669' }}>
+                          Rs. {entry.amount.toLocaleString('en-IN')}
+                        </td>
+                        <td style={{ padding: '8px', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteOtherside(entry.id, entry.reason, entry.amount)}
+                            style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', fontSize: '14px' }}
+                            title="Delete entry"
+                          >
+                            🗑️
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+                {othersideEntries.length > 0 && (
+                  <tfoot>
+                    <tr style={{ background: '#ecfdf5', fontWeight: '900' }}>
+                      <td colSpan="2" style={{ padding: '8px' }}>Total Otherside of Inward</td>
+                      <td style={{ padding: '8px', textAlign: 'right', color: '#059669' }}>Rs. {totalOthersideInward.toLocaleString('en-IN')}</td>
+                      <td></td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+          </div>
+
+          {/* Section D: Monthly Summary / Calculator-Style View */}
+          <div className="admin-card" style={{ background: '#f8fafc', border: '2px solid #0b1f3a' }}>
+            <h3 className="admin-title" style={{ fontSize: '18px', color: '#0b1f3a', display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
+              <span>🧮</span>
+              <span>D. Monthly Financial Calculator &amp; Final Standing ({currentMonthName})</span>
+            </h3>
+
+            <div style={{ maxWidth: '650px', margin: '0 auto', background: '#ffffff', padding: '20px', borderRadius: '12px', border: '1.5px solid #cbd5e1', boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05)' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                  <span style={{ color: '#475569', fontWeight: '600' }}>1. Previous Month Balance / Carry Forward</span>
+                  <strong style={{ color: prevMonthBalance >= 0 ? '#0284c7' : '#b91c1c' }}>Rs. {prevMonthBalance.toLocaleString('en-IN')}</strong>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                  <span style={{ color: '#475569', fontWeight: '600' }}>2. Current Month Collection ({currentMonthName})</span>
+                  <strong style={{ color: '#15803d' }}>+ Rs. {currentMonthCollection.toLocaleString('en-IN')}</strong>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#f0fdf4', borderRadius: '8px', fontWeight: '900', border: '1px solid #bbf7d0' }}>
+                  <span style={{ color: '#166534' }}>= Total Available Chit Amount (1 + 2)</span>
+                  <span style={{ color: '#15803d', fontSize: '16px' }}>Rs. {availableAmount.toLocaleString('en-IN')}</span>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                  <span style={{ color: '#475569', fontWeight: '600' }}>3. Total Otherside of Inward</span>
+                  <strong style={{ color: '#059669' }}>+ Rs. {totalOthersideInward.toLocaleString('en-IN')}</strong>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                  <span style={{ color: '#475569', fontWeight: '600' }}>4. Total A/C Entries</span>
+                  <strong style={{ color: '#7c3aed' }}>- Rs. {totalAC.toLocaleString('en-IN')}</strong>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                  <span style={{ color: '#475569', fontWeight: '600' }}>5. Total My Expenses</span>
+                  <strong style={{ color: '#ea580c' }}>- Rs. {totalExpenses.toLocaleString('en-IN')}</strong>
+                </div>
+
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  padding: '14px 18px',
+                  background: isNetSurplus ? '#0b1f3a' : '#7f1d1d',
+                  color: '#ffffff',
+                  borderRadius: '10px',
+                  marginTop: '10px'
+                }}>
+                  <div>
+                    <div style={{ fontSize: '12px', textTransform: 'uppercase', color: isNetSurplus ? '#94a3b8' : '#fca5a5', fontWeight: '700' }}>
+                      Final Net Remaining Standing
+                    </div>
+                    <div style={{ fontSize: '18px', fontWeight: '900', color: isNetSurplus ? '#86efac' : '#fef08a', marginTop: '2px' }}>
+                      {isNetSurplus ? '🎉 Positive Balance (Surplus)' : '⚠️ Shortage (Deficit)'}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: 'right' }}>
+                    <div style={{ fontSize: '26px', fontWeight: '900', color: isNetSurplus ? '#4ade80' : '#f87171' }}>
+                      Rs. {netFinalStanding.toLocaleString('en-IN')}
+                    </div>
+                    <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
+                      (Chit Balance: Rs. {remainingBalance.toLocaleString('en-IN')})
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     // ==========================================================================
     // ULTRA-ELEGANT & LUXURIOUS ROYAL PASSBOOK VIEW
     // ==========================================================================
-    function CustomerPassbookView({ user, config, version, customers, coreReferrals }) {
+    function CustomerPassbookView({ user, config, version, customers, coreReferrals, targetCustomerId }) {
       const isPartnerAdmin = user.role === 'admin' && user.username !== 'admin';
       const [selectedReferral, setSelectedReferral] = useState(
         isPartnerAdmin ? user.referral : (user.role === 'customer' ? user.referral : coreReferrals[0])
@@ -3735,6 +4952,13 @@
       };
 
       useEffect(() => {
+        if (targetCustomerId) {
+          const matched = displayCustomers.find(c => c.id === targetCustomerId);
+          if (matched) {
+            setSelectedCustomer(matched);
+            return;
+          }
+        }
         if (displayCustomers.length > 0) {
           if (!selectedCustomer || !displayCustomers.find(c => c.id === selectedCustomer.id)) {
             setSelectedCustomer(displayCustomers[0]);
@@ -3742,7 +4966,7 @@
         } else {
           setSelectedCustomer(null);
         }
-      }, [selectedReferral, customers, version]);
+      }, [selectedReferral, customers, version, targetCustomerId]);
 
       const handleDownload = async (format = 'jpg') => {
         const element = printRef.current;
@@ -4210,13 +5434,13 @@
     // ==========================================
     // ADMIN PAYMENT UPDATES
     // ==========================================
-    function AdminPaymentUpdatesView({ user, config, version, customers, coreReferrals, refreshData }) {
+    function AdminPaymentUpdatesView({ user, config, version, customers, coreReferrals, refreshData, onPaymentSuccess }) {
       const isPartnerAdmin = user.role === 'admin' && user.username !== 'admin';
       const [filterReferral, setFilterReferral] = useState(isPartnerAdmin ? user.referral : (coreReferrals[0] || 'PLSSV'));
       const filteredCustomers = customers.filter(c => (isPartnerAdmin ? c.referral === user.referral : (filterReferral === 'All' || c.referral === filterReferral)));
 
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(() => getCurrentSchemeMonthIndex(version || 'JV_1.0'));
       const [selectedCustId, setSelectedCustId] = useState('');
-      const [selectedMonthIndex, setSelectedMonthIndex] = useState(0);
       const [isPaid, setIsPaid] = useState(false);
       const [paidDate, setPaidDate] = useState(new Date().toISOString().split('T')[0]);
       const [isEditingPayment, setIsEditingPayment] = useState(false);
@@ -4231,13 +5455,21 @@
 
       useEffect(() => {
         if (filteredCustomers.length > 0) {
-          if (!filteredCustomers.find(c => c.id === selectedCustId)) {
-            setSelectedCustId(filteredCustomers[0].id);
+          // Prioritize customers who have NOT paid for selectedMonthIndex
+          const unpaidCust = filteredCustomers.find(c => {
+            const pay = c.payments && c.payments[selectedMonthIndex];
+            return !pay || !pay.isPaid;
+          });
+          if (unpaidCust) {
+            setSelectedCustId(unpaidCust.id);
+          } else {
+            // All customers have paid for this month: empty/default selection state
+            setSelectedCustId('');
           }
         } else {
           setSelectedCustId('');
         }
-      }, [filterReferral, customers]);
+      }, [filterReferral, customers, selectedMonthIndex]);
 
       const currentCustomer = customers.find(c => c.id === selectedCustId);
       const isAlreadyWithdrawn = Boolean(currentCustomer && currentCustomer.withdrawal && currentCustomer.withdrawal.isWithdrawn);
@@ -4278,7 +5510,7 @@
         setMsg('');
 
         try {
-          await fetch('/api/payments/update', {
+          const res = await fetch('/api/payments/update', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -4289,6 +5521,10 @@
               paidDate
             })
           });
+          const payData = await res.json();
+          if (!payData.success) {
+            throw new Error(payData.message || "Failed to update payment");
+          }
 
           if (!isAlreadyWithdrawn) {
             await fetch('/api/withdrawals/update', {
@@ -4327,12 +5563,17 @@
           window.jvMasterAccountsCache = {};
           window.jvAdminCache = {};
           window.jvPartnerCache = {};
-          refreshData();
-          setTimeout(() => setMsg(''), 3000);
+          if (refreshData) await refreshData();
+
+          // After payment is saved, navigate to customer's passbook
+          if (onPaymentSuccess) {
+            await onPaymentSuccess(selectedCustId);
+          }
         } catch (e) {
-          alert("Error updating record");
+          alert("Error updating record: " + (e.message || "Please check submission"));
+        } finally {
+          setIsLoading(false);
         }
-        setIsLoading(false);
       };
 
       const handleDeleteCustomer = async () => {
@@ -4377,13 +5618,27 @@
               <div className="form-group">
                 <label>Select Customer:</label>
                 <select value={selectedCustId} onChange={e => setSelectedCustId(e.target.value)}>
-                  {filteredCustomers.map(c => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} — Rs.{c.schemeType} ({c.referral})
-                    </option>
-                  ))}
+                  <option value="">
+                    {filteredCustomers.length > 0 && filteredCustomers.every(c => c.payments && c.payments[selectedMonthIndex] && c.payments[selectedMonthIndex].isPaid)
+                      ? '🎉 All customers have paid for this month'
+                      : '-- Select Customer --'}
+                  </option>
+                  {filteredCustomers.map(c => {
+                    const isPaidThisMonth = c.payments && c.payments[selectedMonthIndex] && c.payments[selectedMonthIndex].isPaid;
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {isPaidThisMonth ? '✓ ' : '⚠️ '}{c.name} — Rs.{c.schemeType} ({c.referral}) {isPaidThisMonth ? '(Paid)' : '(Pending)'}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
+
+              {!selectedCustId && filteredCustomers.length > 0 && (
+                <div style={{ padding: '12px 16px', background: '#f0fdf4', color: '#15803d', borderRadius: '8px', border: '1px solid #bbf7d0', fontWeight: '700', fontSize: '13px' }}>
+                  🎉 All customers under {filterReferral} have paid for {config.months?.[selectedMonthIndex]?.name || `Month ${selectedMonthIndex + 1}`}! You can select any customer above to view or adjust their record.
+                </div>
+              )}
 
               <div className="form-group">
                 <label>Installment Month:</label>
