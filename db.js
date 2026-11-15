@@ -492,6 +492,43 @@ const DB = {
     return customer.toObject();
   },
 
+  async getCustomerAvailableBalance(version, customerId) {
+    const customer = await Customer.findOne({ id: customerId, version }).lean() || await Customer.findOne({ id: customerId }).lean();
+    if (!customer) return { eligibleCollection: 0, outsideInward: 0, availableAmount: 0 };
+
+    const ver = customer.version || version || 'JV_1.0';
+    const config = CHIT_CONFIGS[ver] || CHIT_CONFIGS['JV_1.0'];
+    const scheme = (config.schemes && config.schemes[customer.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
+
+    let eligibleCollection = 0;
+    (customer.payments || []).forEach((p, idx) => {
+      if (p && p.isPaid) {
+        const amt = (p.amount && p.amount > 0) ? p.amount : ((scheme.monthlyPayable && scheme.monthlyPayable[idx]) || scheme.basePayable);
+        eligibleCollection += amt;
+      }
+    });
+
+    let outsideInward = 0;
+    const transfers = await Transfer.find({ version: ver, isOutside: true, entryType: 'CR' }).lean();
+    const cName = (customer.name || '').toLowerCase().trim();
+    const cId = (customer.id || '').toLowerCase().trim();
+    for (const t of transfers) {
+      const note = (t.notes || '').toLowerCase();
+      const party = (t.otherPartyName || t.otherSenderName || '').toLowerCase();
+      if ((cName && (party.includes(cName) || note.includes(cName))) || (cId && note.includes(cId))) {
+        outsideInward += (t.amount || 0);
+      }
+    }
+
+    const availableAmount = eligibleCollection + outsideInward;
+    return {
+      customer,
+      eligibleCollection,
+      outsideInward,
+      availableAmount
+    };
+  },
+
   async deleteCustomer(version, customerId) {
     await Customer.deleteOne({ id: customerId, version });
     await User.deleteMany({ customerId });
@@ -849,6 +886,246 @@ const DB = {
       version: targetVersion,
       monthlyBreakdown: monthlyList,
       versionBreakdown: versionTotals
+    };
+  },
+
+  // Comprehensive Scheme Financial Report for Individual Partners & Master Overview
+  async getSchemeFinancialReport(version = 'JV_1.0') {
+    const config = CHIT_CONFIGS[version] || CHIT_CONFIGS['JV_1.0'] || {};
+    const customers = await this.getCustomers(version);
+    const acc = await this.getAccountsData();
+    const transfers = (acc.transfers || []).filter(t => t.version === version);
+    const disbursals = (acc.disbursals || []).filter(d => d.version === version);
+
+    const CAL_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const startCal = config.startCalendarMonth || 10;
+    const numMonths = (config.months || []).length || 12;
+
+    // 1. Precalculate monthly customer collections per partner and overall
+    const monthlyCollections = [];
+    for (let m = 0; m < numMonths; m++) {
+      let mTotal = 0;
+      const byPartner = {};
+      CORE_REFERRALS.forEach(r => byPartner[r] = 0);
+
+      customers.forEach(c => {
+        const scheme = (config.schemes && config.schemes[c.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
+        (c.payments || []).forEach((payItem, payIdx) => {
+          if (payItem && payItem.isPaid) {
+            const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, version) : payIdx;
+            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
+            if (targetColIdx === m) {
+              const payable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable || 1000;
+              mTotal += payable;
+              if (byPartner[c.referral] !== undefined) {
+                byPartner[c.referral] += payable;
+              }
+            }
+          }
+        });
+      });
+
+      const calIdx = (startCal - 1 + m) % 12;
+      const monthName = CAL_MONTHS_SHORT[calIdx];
+
+      monthlyCollections.push({
+        monthIndex: m,
+        monthName,
+        monthEn: (config.months && config.months[m] && config.months[m].name) || monthName,
+        monthTa: (config.months && config.months[m] && config.months[m].tamilName) || '',
+        totalCollection: mTotal,
+        byPartner
+      });
+    }
+
+    // 2. Partner-wise month-by-month financial ledger (with running balances)
+    const partnerReports = {};
+    CORE_REFERRALS.forEach(partner => {
+      let runningBalance = 0;
+      const partnerMonths = [];
+
+      for (let m = 0; m < numMonths; m++) {
+        const monthMeta = monthlyCollections[m];
+        const openingBalance = runningBalance;
+
+        // Customer collections for this partner
+        const customerCollectionCR = monthMeta.byPartner[partner] || 0;
+
+        // Customer withdrawals / auction disbursals paid out by this partner
+        const customerWithdrawDR = disbursals
+          .filter(d => d.monthIndex === m && d.disbursedBy === partner)
+          .reduce((sum, d) => sum + (d.amount || 0), 0);
+
+        // Inside CR: Received from other JV partners (not Others, not outside)
+        const insideCR = transfers
+          .filter(t => t.monthIndex === m && t.toReferral === partner && t.fromReferral !== 'Others' && !t.isOutside && CORE_REFERRALS.includes(t.fromReferral))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        // Inside DR: Sent to other JV partners (not Others, not outside)
+        const insideDR = transfers
+          .filter(t => t.monthIndex === m && t.fromReferral === partner && t.toReferral !== 'Others' && !t.isOutside && CORE_REFERRALS.includes(t.toReferral))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        // Outside CR: Received from sources outside JV partners (external receipts)
+        const outsideCR = transfers
+          .filter(t => t.monthIndex === m && t.toReferral === partner && (t.fromReferral === 'Others' || t.isOutside))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        // Outside DR: Sent to sources outside JV partners (external payouts)
+        const outsideDR = transfers
+          .filter(t => t.monthIndex === m && t.fromReferral === partner && (t.toReferral === 'Others' || t.isOutside))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        // Total CR & Total DR
+        const totalCR = customerCollectionCR + insideCR + outsideCR;
+        const totalDR = customerWithdrawDR + insideDR + outsideDR;
+        const netMovement = totalCR - totalDR;
+
+        // Closing Balance
+        const closingBalance = openingBalance + netMovement;
+        runningBalance = closingBalance;
+
+        partnerMonths.push({
+          monthIndex: m,
+          monthName: monthMeta.monthName,
+          openingBalance,
+          customerCollectionCR,
+          customerWithdrawDR,
+          insideCR,
+          insideDR,
+          outsideCR,
+          outsideDR,
+          totalCR,
+          totalDR,
+          netMovement,
+          closingBalance
+        });
+      }
+
+      // Totals for this partner
+      const totals = {
+        openingBalance: partnerMonths.length > 0 ? partnerMonths[0].openingBalance : 0,
+        customerCollectionCR: partnerMonths.reduce((s, x) => s + x.customerCollectionCR, 0),
+        customerWithdrawDR: partnerMonths.reduce((s, x) => s + x.customerWithdrawDR, 0),
+        insideCR: partnerMonths.reduce((s, x) => s + x.insideCR, 0),
+        insideDR: partnerMonths.reduce((s, x) => s + x.insideDR, 0),
+        outsideCR: partnerMonths.reduce((s, x) => s + x.outsideCR, 0),
+        outsideDR: partnerMonths.reduce((s, x) => s + x.outsideDR, 0),
+        totalCR: partnerMonths.reduce((s, x) => s + x.totalCR, 0),
+        totalDR: partnerMonths.reduce((s, x) => s + x.totalDR, 0),
+        netMovement: partnerMonths.reduce((s, x) => s + x.netMovement, 0),
+        closingBalance: partnerMonths.length > 0 ? partnerMonths[partnerMonths.length - 1].closingBalance : 0
+      };
+
+      partnerReports[partner] = {
+        partner,
+        months: partnerMonths,
+        totals
+      };
+    });
+
+    // 3. Referral Breakdown (strictly chit customer collections)
+    const referralBreakdown = monthlyCollections.map(m => ({
+      monthIndex: m.monthIndex,
+      monthName: m.monthName,
+      totalCollection: m.totalCollection,
+      byPartner: m.byPartner
+    }));
+
+    const referralTotals = {
+      totalCollection: referralBreakdown.reduce((s, m) => s + m.totalCollection, 0),
+      byPartner: {}
+    };
+    CORE_REFERRALS.forEach(r => {
+      referralTotals.byPartner[r] = referralBreakdown.reduce((s, m) => s + (m.byPartner[r] || 0), 0);
+    });
+
+    // 4. Overall Scheme Consolidated Summary
+    let overallRunningBalance = 0;
+    const overallMonths = [];
+    for (let m = 0; m < numMonths; m++) {
+      const monthMeta = monthlyCollections[m];
+      const openingBalance = overallRunningBalance;
+
+      const customerCollectionCR = monthMeta.totalCollection;
+      const customerWithdrawDR = disbursals
+        .filter(d => d.monthIndex === m)
+        .reduce((s, d) => s + (d.amount || 0), 0);
+
+      const insideCR = transfers
+        .filter(t => t.monthIndex === m && t.fromReferral !== 'Others' && t.toReferral !== 'Others' && !t.isOutside && CORE_REFERRALS.includes(t.fromReferral) && CORE_REFERRALS.includes(t.toReferral))
+        .reduce((s, t) => s + (t.amount || 0), 0);
+      const insideDR = insideCR;
+
+      const outsideCR = transfers
+        .filter(t => t.monthIndex === m && (t.fromReferral === 'Others' || t.isOutside) && CORE_REFERRALS.includes(t.toReferral))
+        .reduce((s, t) => s + (t.amount || 0), 0);
+
+      const outsideDR = transfers
+        .filter(t => t.monthIndex === m && (t.toReferral === 'Others' || t.isOutside) && CORE_REFERRALS.includes(t.fromReferral))
+        .reduce((s, t) => s + (t.amount || 0), 0);
+
+      const totalCR = customerCollectionCR + outsideCR;
+      const totalDR = customerWithdrawDR + outsideDR;
+      const netMovement = totalCR - totalDR;
+      const closingBalance = openingBalance + netMovement;
+      overallRunningBalance = closingBalance;
+
+      overallMonths.push({
+        monthIndex: m,
+        monthName: monthMeta.monthName,
+        openingBalance,
+        customerCollectionCR,
+        customerWithdrawDR,
+        insideCR,
+        insideDR,
+        outsideCR,
+        outsideDR,
+        totalCR,
+        totalDR,
+        netMovement,
+        closingBalance
+      });
+    }
+
+    const overallTotals = {
+      openingBalance: 0,
+      customerCollectionCR: overallMonths.reduce((s, x) => s + x.customerCollectionCR, 0),
+      customerWithdrawDR: overallMonths.reduce((s, x) => s + x.customerWithdrawDR, 0),
+      insideCR: overallMonths.reduce((s, x) => s + x.insideCR, 0),
+      insideDR: overallMonths.reduce((s, x) => s + x.insideDR, 0),
+      outsideCR: overallMonths.reduce((s, x) => s + x.outsideCR, 0),
+      outsideDR: overallMonths.reduce((s, x) => s + x.outsideDR, 0),
+      totalCR: overallMonths.reduce((s, x) => s + x.totalCR, 0),
+      totalDR: overallMonths.reduce((s, x) => s + x.totalDR, 0),
+      netMovement: overallMonths.reduce((s, x) => s + x.netMovement, 0),
+      closingBalance: overallMonths.length > 0 ? overallMonths[overallMonths.length - 1].closingBalance : 0
+    };
+
+    let totalWithdrawals = 0;
+    let referralWithdrawals = {};
+    CORE_REFERRALS.forEach(r => referralWithdrawals[r] = 0);
+    customers.forEach(c => {
+      if (c.withdrawal && c.withdrawal.isWithdrawn) {
+        totalWithdrawals += 1;
+        if (referralWithdrawals[c.referral] !== undefined) {
+          referralWithdrawals[c.referral] += 1;
+        }
+      }
+    });
+
+    return {
+      version,
+      totalCustomers: customers.length,
+      totalWithdrawals,
+      referralWithdrawals,
+      partnerReports,
+      referralBreakdown,
+      referralTotals,
+      overallReport: {
+        months: overallMonths,
+        totals: overallTotals
+      }
     };
   },
 

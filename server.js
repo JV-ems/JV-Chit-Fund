@@ -200,13 +200,60 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { success: true, message: 'Payment updated', customer: updated });
       }
 
+      // Available Balance for Customer (Eligible Collections + Outside Inward)
+      if (pathname === '/api/customers/available-balance' && method === 'GET') {
+        const version = parsedUrl.query.version || 'JV_1.0';
+        const customerId = parsedUrl.query.customerId;
+        if (!customerId) {
+          return sendJSON(res, 400, { success: false, message: 'CustomerId required' });
+        }
+        const data = await DB.getCustomerAvailableBalance(version, customerId);
+        return sendJSON(res, 200, { success: true, ...data });
+      }
+
       // 7. Update Auction Withdrawal
       if (pathname === '/api/withdrawals/update' && method === 'POST') {
         const body = await parseBody(req);
-        const { version, customerId, isWithdrawn, withdrawDate, disbursedBy, amount } = body;
+        const { version, customerId, isWithdrawn, withdrawDate, disbursedBy, amount, partnerReferral, confirmNegativeBalance } = body;
 
         if (!version || !customerId) {
           return sendJSON(res, 400, { success: false, message: 'Missing required fields' });
+        }
+
+        const customer = await DB.getCustomerById(version, customerId);
+        if (!customer) {
+          return sendJSON(res, 404, { success: false, message: 'Customer not found' });
+        }
+
+        // Partner authorization check: logged-in partner may ONLY withdraw for their own customer
+        const actingPartner = partnerReferral || (disbursedBy && disbursedBy !== 'admin' ? disbursedBy : null);
+        if (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
+          if (customer.referral !== actingPartner) {
+            return sendJSON(res, 403, {
+              success: false,
+              message: `Unauthorized: Partner ${actingPartner} cannot withdraw for ${customer.name} (belongs to ${customer.referral})`
+            });
+          }
+        }
+
+        // Available balance validation
+        if (isWithdrawn) {
+          const { availableAmount, eligibleCollection, outsideInward } = await DB.getCustomerAvailableBalance(version, customerId);
+          const withdrawAmt = parseFloat(amount) || 0;
+          const remainingBalance = availableAmount - withdrawAmt;
+
+          if (remainingBalance < 0 && !confirmNegativeBalance) {
+            return sendJSON(res, 400, {
+              success: false,
+              requiresConfirmation: true,
+              availableAmount,
+              eligibleCollection,
+              outsideInward,
+              requestedAmount: withdrawAmt,
+              negativeBalance: Math.abs(remainingBalance),
+              message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds available balance of Rs. ${availableAmount}. Confirmation required.`
+            });
+          }
         }
 
         const updated = await DB.updateWithdrawal(version, customerId, isWithdrawn, withdrawDate, disbursedBy, amount);
@@ -219,62 +266,14 @@ async function handleRequest(req, res) {
 
       // 8. Financial Reports Analytics
       if (pathname === '/api/reports' && method === 'GET') {
-        const version = parsedUrl.query.version || 'JV_3.0';
-        const config = CHIT_CONFIGS[version] || CHIT_CONFIGS['JV_3.0'];
-        const customers = await DB.getCustomers(version);
-
-        const monthlyStats = config.months.map((mObj, mIdx) => {
-          let totalCollection = 0;
-          let referralSplit = {};
-          CORE_REFERRALS.forEach(r => referralSplit[r] = 0);
-
-          customers.forEach(c => {
-            const scheme = config.schemes[c.schemeType] || Object.values(config.schemes)[0];
-            (c.payments || []).forEach((payItem, payIdx) => {
-              if (payItem && payItem.isPaid) {
-                const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, version) : payIdx;
-                const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
-
-                if (targetColIdx === mIdx) {
-                  const payable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable;
-                  totalCollection += payable;
-                  if (referralSplit[c.referral] !== undefined) {
-                    referralSplit[c.referral] += payable;
-                  }
-                }
-              }
-            });
-          });
-
-          return {
-            monthIndex: mIdx,
-            monthTa: mObj.ta,
-            monthEn: mObj.en,
-            totalCollection,
-            referralSplit
-          };
-        });
-
-        let totalWithdrawals = 0;
-        let referralWithdrawals = {};
-        CORE_REFERRALS.forEach(r => referralWithdrawals[r] = 0);
-
-        customers.forEach(c => {
-          if (c.withdrawal && c.withdrawal.isWithdrawn) {
-            totalWithdrawals += 1;
-            if (referralWithdrawals[c.referral] !== undefined) {
-              referralWithdrawals[c.referral] += 1;
-            }
-          }
-        });
+        const version = parsedUrl.query.version || 'JV_1.0';
+        const partner = parsedUrl.query.partner || null;
+        const report = await DB.getSchemeFinancialReport(version);
 
         return sendJSON(res, 200, {
           success: true,
-          version,
-          monthlyStats,
-          totalCustomers: customers.length,
-          totalWithdrawals,
-          referralWithdrawals
+          requestedPartner: partner,
+          ...report
         });
       }
 
@@ -337,19 +336,53 @@ async function handleRequest(req, res) {
 
       if (pathname === '/api/accounts/disbursals' && method === 'POST') {
         const body = await parseBody(req);
-        const { version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes } = body;
+        const { version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes, partnerReferral, confirmNegativeBalance } = body;
 
         if (!version || monthIndex === undefined || !customerId || !disbursedBy || !amount) {
           return sendJSON(res, 400, { success: false, message: 'Missing required disbursal fields' });
+        }
+
+        const customer = await DB.getCustomerById(version, customerId);
+        if (!customer) {
+          return sendJSON(res, 404, { success: false, message: 'Customer not found' });
+        }
+
+        // Partner authorization check: logged-in partner can ONLY disburse for their own customer
+        const actingPartner = partnerReferral || (disbursedBy && disbursedBy !== 'admin' ? disbursedBy : null);
+        if (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
+          if (customer.referral !== actingPartner) {
+            return sendJSON(res, 403, {
+              success: false,
+              message: `Unauthorized: Partner ${actingPartner} cannot disburse payout for ${customer.name} (belongs to ${customer.referral})`
+            });
+          }
+        }
+
+        // Available balance validation
+        const { availableAmount, eligibleCollection, outsideInward } = await DB.getCustomerAvailableBalance(version, customerId);
+        const withdrawAmt = parseFloat(amount) || 0;
+        const remainingBalance = availableAmount - withdrawAmt;
+
+        if (remainingBalance < 0 && !confirmNegativeBalance) {
+          return sendJSON(res, 400, {
+            success: false,
+            requiresConfirmation: true,
+            availableAmount,
+            eligibleCollection,
+            outsideInward,
+            requestedAmount: withdrawAmt,
+            negativeBalance: Math.abs(remainingBalance),
+            message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds available balance of Rs. ${availableAmount}. Confirmation required.`
+          });
         }
 
         const disbursal = await DB.recordDisbursal({
           version,
           monthIndex,
           customerId,
-          customerName,
+          customerName: customerName || customer.name,
           disbursedBy,
-          amount,
+          amount: withdrawAmt,
           date,
           notes
         });

@@ -5449,9 +5449,25 @@
       const [withdrawDate, setWithdrawDate] = useState(new Date().toISOString().split('T')[0]);
       const [disbursedBy, setDisbursedBy] = useState(isPartnerAdmin ? user.referral : coreReferrals[0]);
       const [withdrawAmount, setWithdrawAmount] = useState(0);
+      const [custOutsideInward, setCustOutsideInward] = useState(0);
 
       const [isLoading, setIsLoading] = useState(false);
       const [msg, setMsg] = useState('');
+
+      useEffect(() => {
+        if (!selectedCustId) {
+          setCustOutsideInward(0);
+          return;
+        }
+        fetch(`/api/customers/available-balance?version=${version}&customerId=${selectedCustId}`)
+          .then(r => r.json())
+          .then(d => {
+            if (d.success) {
+              setCustOutsideInward(d.outsideInward || 0);
+            }
+          })
+          .catch(() => setCustOutsideInward(0));
+      }, [selectedCustId, version]);
 
       useEffect(() => {
         if (filteredCustomers.length > 0) {
@@ -5476,6 +5492,26 @@
       const currentPayRecord = currentCustomer && currentCustomer.payments && currentCustomer.payments[selectedMonthIndex];
       const isAlreadyPaid = Boolean(currentPayRecord && currentPayRecord.isPaid);
 
+      // Customer available balance calculations for withdrawal validation
+      const scheme = (config.schemes && currentCustomer && config.schemes[currentCustomer.schemeType]) || 
+        (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
+
+      let eligibleCollection = 0;
+      if (currentCustomer && currentCustomer.payments) {
+        currentCustomer.payments.forEach((p, pIdx) => {
+          if (p && p.isPaid) {
+            const amt = (p.amount && p.amount > 0) ? p.amount : ((scheme.monthlyPayable && scheme.monthlyPayable[pIdx]) || scheme.basePayable);
+            eligibleCollection += amt;
+          }
+        });
+      }
+
+      const availableAmount = eligibleCollection + custOutsideInward;
+      const withdrawNum = parseFloat(withdrawAmount) || 0;
+      const remainingBalance = availableAmount - withdrawNum;
+      const isNegativeBalance = isWithdraw && remainingBalance < 0;
+      const negativeDeficit = Math.abs(remainingBalance);
+
       useEffect(() => {
         if (!currentCustomer) return;
         const pay = currentCustomer.payments && currentCustomer.payments[selectedMonthIndex];
@@ -5492,14 +5528,14 @@
         if (currentCustomer.withdrawal && currentCustomer.withdrawal.isWithdrawn) {
           setIsWithdraw(true);
           setWithdrawDate(currentCustomer.withdrawal.withdrawDate || new Date().toISOString().split('T')[0]);
-          setDisbursedBy(currentCustomer.withdrawal.disbursedBy || currentCustomer.referral);
+          setDisbursedBy(currentCustomer.withdrawal.disbursedBy || (isPartnerAdmin ? user.referral : currentCustomer.referral));
           setWithdrawAmount(currentCustomer.withdrawal.amount || 0);
         } else {
           setIsWithdraw(false);
           setWithdrawDate(new Date().toISOString().split('T')[0]);
-          setDisbursedBy(currentCustomer.referral);
-          const scheme = config.schemes[currentCustomer.schemeType] || Object.values(config.schemes)[0];
-          setWithdrawAmount(scheme && scheme.received ? scheme.received[selectedMonthIndex] : 0);
+          setDisbursedBy(isPartnerAdmin ? user.referral : currentCustomer.referral);
+          const sc = config.schemes[currentCustomer.schemeType] || Object.values(config.schemes)[0];
+          setWithdrawAmount(sc && sc.received ? sc.received[selectedMonthIndex] : 0);
         }
       }, [selectedCustId, selectedMonthIndex, customers]);
 
@@ -5509,25 +5545,57 @@
         setIsLoading(true);
         setMsg('');
 
+        // 1. Partner authorization check: logged-in partner cannot touch other partner's customers
+        if (isPartnerAdmin && currentCustomer && currentCustomer.referral !== user.referral) {
+          alert(`Unauthorized: You can only record payments or withdrawals for your own customers (${user.referral}). Customer ${currentCustomer.name} belongs to ${currentCustomer.referral}.`);
+          setIsLoading(false);
+          return;
+        }
+
+        // 2. Withdrawal balance validation with mandatory confirmation popup if negative
+        if (isWithdraw && !isAlreadyWithdrawn) {
+          if (remainingBalance < 0) {
+            const confirmMsg = 
+              `⚠️ WARNING: INSUFFICIENT CUSTOMER BALANCE\n\n` +
+              `Customer: ${currentCustomer.name}\n` +
+              `Eligible Collection Paid: Rs. ${eligibleCollection.toLocaleString('en-IN')}\n` +
+              `Outside Inward: Rs. ${custOutsideInward.toLocaleString('en-IN')}\n` +
+              `Total Available Balance: Rs. ${availableAmount.toLocaleString('en-IN')}\n` +
+              `Requested Withdrawal Amount: Rs. ${withdrawNum.toLocaleString('en-IN')}\n\n` +
+              `⚠️ This withdrawal will make the customer's balance negative by -Rs. ${negativeDeficit.toLocaleString('en-IN')}.\n\n` +
+              `Click OK to confirm and proceed with this withdrawal, or Cancel to abort.`;
+
+            const confirmed = window.confirm(confirmMsg);
+            if (!confirmed) {
+              setIsLoading(false);
+              return; // Canceled: DO NOT save anything!
+            }
+          }
+        }
+
         try {
-          const res = await fetch('/api/payments/update', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              version,
-              customerId: selectedCustId,
-              monthIndex: selectedMonthIndex,
-              isPaid,
-              paidDate
-            })
-          });
-          const payData = await res.json();
-          if (!payData.success) {
-            throw new Error(payData.message || "Failed to update payment");
+          // Only update payment if editing payment or status explicitly changed
+          if (isEditingPayment || isPaid !== isAlreadyPaid) {
+            const res = await fetch('/api/payments/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                version,
+                customerId: selectedCustId,
+                monthIndex: selectedMonthIndex,
+                isPaid,
+                paidDate
+              })
+            });
+            const payData = await res.json();
+            if (!payData.success) {
+              throw new Error(payData.message || "Failed to update payment");
+            }
           }
 
-          if (!isAlreadyWithdrawn) {
-            await fetch('/api/withdrawals/update', {
+          if (!isAlreadyWithdrawn && isWithdraw) {
+            const effectiveDisbursedBy = isPartnerAdmin ? user.referral : disbursedBy;
+            const withRes = await fetch('/api/withdrawals/update', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -5535,13 +5603,19 @@
                 customerId: selectedCustId,
                 isWithdrawn: isWithdraw,
                 withdrawDate,
-                disbursedBy,
-                amount: parseFloat(withdrawAmount) || 0
+                disbursedBy: effectiveDisbursedBy,
+                amount: withdrawNum,
+                confirmNegativeBalance: true,
+                partnerReferral: isPartnerAdmin ? user.referral : null
               })
             });
+            const withData = await withRes.json();
+            if (!withData.success) {
+              throw new Error(withData.message || "Failed to update withdrawal");
+            }
 
-            if (isWithdraw && currentCustomer) {
-              await fetch('/api/accounts/disbursals', {
+            if (currentCustomer) {
+              const disbRes = await fetch('/api/accounts/disbursals', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -5549,12 +5623,18 @@
                   monthIndex: selectedMonthIndex,
                   customerId: selectedCustId,
                   customerName: currentCustomer.name,
-                  disbursedBy,
-                  amount: parseFloat(withdrawAmount) || 0,
+                  disbursedBy: effectiveDisbursedBy,
+                  amount: withdrawNum,
                   date: withdrawDate,
-                  notes: `Auction payout for Month ${selectedMonthIndex + 1}`
+                  notes: `Auction payout for Month ${selectedMonthIndex + 1}`,
+                  confirmNegativeBalance: true,
+                  partnerReferral: isPartnerAdmin ? user.referral : null
                 })
               });
+              const disbData = await disbRes.json();
+              if (!disbData.success) {
+                throw new Error(disbData.message || "Failed to record disbursal");
+              }
             }
           }
 
@@ -5758,8 +5838,8 @@
                     </div>
                     <div>
                       <label style={{ fontSize: '13px', fontWeight: '700' }}>Disbursed By Person:</label>
-                      {isAlreadyWithdrawn ? (
-                        <input type="text" value={disbursedBy} disabled style={{ background: '#f8fafc', fontWeight: '700' }} />
+                      {isAlreadyWithdrawn || isPartnerAdmin ? (
+                        <input type="text" value={isPartnerAdmin ? user.referral : disbursedBy} disabled style={{ background: '#f8fafc', fontWeight: '700' }} />
                       ) : (
                         <select value={disbursedBy} onChange={e => setDisbursedBy(e.target.value)}>
                           {coreReferrals.map(r => <option key={r} value={r}>{r}</option>)}
@@ -5775,6 +5855,57 @@
                         onChange={e => setWithdrawAmount(e.target.value)}
                         required
                       />
+                    </div>
+
+                    {/* Customer Available Balance Breakdown Card */}
+                    <div style={{
+                      marginTop: '8px',
+                      padding: '12px',
+                      borderRadius: '8px',
+                      background: '#ffffff',
+                      border: `1.5px solid ${isNegativeBalance ? '#ef4444' : '#cbd5e1'}`
+                    }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px', fontSize: '12px' }}>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Eligible Collection:</span>
+                          <div style={{ fontWeight: '800', color: '#15803d', fontSize: '13px' }}>Rs. {eligibleCollection.toLocaleString('en-IN')}</div>
+                        </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Outside Inward:</span>
+                          <div style={{ fontWeight: '800', color: '#7c3aed', fontSize: '13px' }}>Rs. {custOutsideInward.toLocaleString('en-IN')}</div>
+                        </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Total Available:</span>
+                          <div style={{ fontWeight: '900', color: '#0f172a', fontSize: '14px' }}>Rs. {availableAmount.toLocaleString('en-IN')}</div>
+                        </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Remaining Balance:</span>
+                          <div style={{ fontWeight: '900', color: isNegativeBalance ? '#dc2626' : '#15803d', fontSize: '14px' }}>
+                            {isNegativeBalance ? `-Rs. ${negativeDeficit.toLocaleString('en-IN')}` : `Rs. ${remainingBalance.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
+                      </div>
+
+                      {isNegativeBalance && (
+                        <div style={{
+                          marginTop: '10px',
+                          padding: '8px 10px',
+                          borderRadius: '6px',
+                          background: '#fef2f2',
+                          border: '1px solid #f87171',
+                          color: '#b91c1c',
+                          fontSize: '12px',
+                          fontWeight: '700',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px'
+                        }}>
+                          <span>⚠️</span>
+                          <span>
+                            <strong>Negative Balance Warning:</strong> This withdrawal exceeds available funds by <strong>Rs. {negativeDeficit.toLocaleString('en-IN')}</strong>. A confirmation popup will be shown upon clicking Save.
+                          </span>
+                        </div>
+                      )}
                     </div>
                     {isAlreadyWithdrawn && (
                       <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', marginTop: '4px' }}>
@@ -5805,12 +5936,15 @@
     // REPORTS VIEW
     // ==========================================
     function ReportsView({ user, config, version, coreReferrals }) {
+      const isMasterAdmin = user.role === 'admin' && user.username === 'admin';
+      const initialPartner = (!isMasterAdmin && user.referral) ? user.referral : (coreReferrals[0] || 'PLSSV');
+      const [selectedPartner, setSelectedPartner] = useState(initialPartner);
       const [reportData, setReportData] = useState(null);
       const [isLoading, setIsLoading] = useState(true);
 
       useEffect(() => {
         setIsLoading(true);
-        fetch(`/api/reports?version=${version}`)
+        fetch(`/api/reports?version=${version}&partner=${selectedPartner}`)
           .then(res => res.json())
           .then(data => {
             if (data.success) {
@@ -5819,7 +5953,7 @@
           })
           .catch(e => console.error("Error fetching reports", e))
           .finally(() => setIsLoading(false));
-      }, [version]);
+      }, [version, selectedPartner]);
 
       if (isLoading) {
         return <div style={{ textAlign: 'center', padding: '50px', fontSize: '18px' }}>Loading Financial Report...</div>;
@@ -5829,10 +5963,14 @@
         return <div style={{ textAlign: 'center', padding: '50px' }}>No report data available</div>;
       }
 
-      const totalOverallCollection = (reportData.monthlyStats || []).reduce((acc, m) => acc + m.totalCollection, 0);
+      const totalOverallCollection = reportData.referralTotals?.totalCollection || (reportData.overallReport?.totals?.customerCollectionCR || 0);
+      const activePartnerReport = (reportData.partnerReports && reportData.partnerReports[selectedPartner]) || { months: [], totals: {} };
+      const partnerMonths = activePartnerReport.months || [];
+      const partnerTotals = activePartnerReport.totals || {};
 
       return (
         <div className="fade-in">
+          {/* Header & KPI Summary */}
           <div style={{ textAlign: 'center', marginBottom: '22px' }}>
             <h2 style={{ fontSize: '24px', fontWeight: '900', color: '#0b1f3a' }}>
               📊 {config.title || 'JayanVijayan Chit Fund'} — {version.replace('_', ' ')} Scheme Report
@@ -5842,10 +5980,10 @@
                 💰 Total Collections: Rs. {totalOverallCollection.toLocaleString('en-IN')}
               </div>
               <div style={{ background: '#fee2e2', padding: '10px 22px', borderRadius: '12px', fontWeight: '800', color: '#b91c1c', fontSize: '15px', border: '1px solid #fecaca' }}>
-                🎉 Total Withdrawals: {reportData.totalWithdrawals} Members
+                🎉 Total Withdrawals: {reportData.totalWithdrawals || 0} Members
               </div>
               <div style={{ background: '#e0f2fe', padding: '10px 22px', borderRadius: '12px', fontWeight: '800', color: '#0369a1', fontSize: '15px', border: '1px solid #bae6fd' }}>
-                👥 Total Members: {reportData.totalCustomers}
+                👥 Total Members: {reportData.totalCustomers || 0}
               </div>
             </div>
           </div>
@@ -5902,49 +6040,388 @@
             </div>
           </div>
 
-          <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0b1f3a', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>📈</span>
-            <span>Monthly Collections & Referral Breakdown</span>
-          </h3>
+          {/* PARTNER SELECTOR BAR */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '24px', background: '#f8fafc', padding: '14px 18px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '14px', fontWeight: '800', color: '#0f172a' }}>👤 Select Referral Partner:</span>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {coreReferrals.map(r => {
+                  const isSelected = selectedPartner === r;
+                  const isSelf = user.referral === r;
+                  return (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setSelectedPartner(r)}
+                      style={{
+                        padding: '8px 18px',
+                        borderRadius: '8px',
+                        fontWeight: '800',
+                        fontSize: '13px',
+                        border: isSelected ? '2px solid #0f172a' : '1px solid #cbd5e1',
+                        backgroundColor: isSelected ? '#0f172a' : '#ffffff',
+                        color: isSelected ? '#ffffff' : '#334155',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        transition: 'all 0.15s'
+                      }}
+                    >
+                      <span>{r}</span>
+                      {isSelf && (
+                        <span style={{ fontSize: '11px', background: isSelected ? '#334155' : '#e2e8f0', color: isSelected ? '#ffffff' : '#0f172a', padding: '2px 6px', borderRadius: '4px' }}>
+                          You
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '700' }}>
+              Showing Financial Ledger for: <strong style={{ color: '#0f172a', fontSize: '14px' }}>{selectedPartner}</strong>
+            </div>
+          </div>
 
-          <div className="passbook-table-container" style={{ overflowX: 'auto' }}>
-            <table className="passbook-table">
-              <thead>
-                <tr>
-                  <th rowSpan="2" style={{ width: '50px' }}>#</th>
-                  <th rowSpan="2">Month</th>
-                  <th style={{ backgroundColor: '#047857', color: '#ffffff', fontSize: '14px' }}>Month Total</th>
-                  <th colSpan={coreReferrals.length} style={{ backgroundColor: '#1e40af', color: '#ffffff', fontSize: '14px' }}>
-                    Referral Split
-                  </th>
-                </tr>
-                <tr>
-                  <th style={{ backgroundColor: '#059669', color: '#ffffff' }}>Collections (Rs.)</th>
-                  {coreReferrals.map(r => (
-                    <th key={r} style={{ backgroundColor: '#2563eb', fontSize: '13px' }}>{r}</th>
+          {/* TABLE 1: MONTHLY ACCOUNT SUMMARY */}
+          <div style={{ marginBottom: '32px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0b1f3a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>📑</span>
+                <span>1. Monthly Account Summary — {selectedPartner}</span>
+              </h3>
+              <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b' }}>
+                Complete monthly ledger of Customer Collections, Disbursals, Inside & Outside Transfers, and Closing Balance
+              </div>
+            </div>
+
+            <div className="passbook-table-container" style={{ overflowX: 'auto', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+              <table className="passbook-table" style={{ fontSize: '12.5px' }}>
+                <thead>
+                  <tr style={{ backgroundColor: '#0f172a', color: '#ffffff' }}>
+                    <th style={{ width: '45px', textAlign: 'center' }}>#</th>
+                    <th style={{ textAlign: 'left', minWidth: '70px' }}>Month</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#047857', color: '#ffffff', minWidth: '130px' }}>Customer Collection CR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#b91c1c', color: '#ffffff', minWidth: '130px' }}>Customer Withdraw / Payment DR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#1d4ed8', color: '#ffffff', minWidth: '120px' }}>Inside CR (Received from other JV partners)</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#c2410c', color: '#ffffff', minWidth: '120px' }}>Inside DR (Sent to other JV partners)</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#7c3aed', color: '#ffffff', minWidth: '120px' }}>Outside CR (Received from sources outside JV partners)</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#be123c', color: '#ffffff', minWidth: '120px' }}>Outside DR (Sent to sources outside JV partners)</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#0f766e', color: '#ffffff', minWidth: '100px' }}>Total CR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#991b1b', color: '#ffffff', minWidth: '100px' }}>Total DR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#020617', color: '#ffffff', minWidth: '120px' }}>Closing Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {partnerMonths.map((m, idx) => (
+                    <tr key={idx} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
+                      <td style={{ fontWeight: '700', textAlign: 'center', color: '#64748b' }}>{idx + 1}</td>
+                      <td style={{ fontWeight: '800', color: '#0f172a' }}>{m.monthName}</td>
+                      <td style={{ textAlign: 'right', color: m.customerCollectionCR > 0 ? '#15803d' : '#94a3b8', fontWeight: '700' }}>
+                        {m.customerCollectionCR > 0 ? `Rs. ${m.customerCollectionCR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: m.customerWithdrawDR > 0 ? '#b91c1c' : '#94a3b8', fontWeight: '700' }}>
+                        {m.customerWithdrawDR > 0 ? `Rs. ${m.customerWithdrawDR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: m.insideCR > 0 ? '#1d4ed8' : '#94a3b8', fontWeight: '700' }}>
+                        {m.insideCR > 0 ? `Rs. ${m.insideCR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: m.insideDR > 0 ? '#c2410c' : '#94a3b8', fontWeight: '700' }}>
+                        {m.insideDR > 0 ? `Rs. ${m.insideDR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: m.outsideCR > 0 ? '#7c3aed' : '#94a3b8', fontWeight: '700' }}>
+                        {m.outsideCR > 0 ? `Rs. ${m.outsideCR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: m.outsideDR > 0 ? '#be123c' : '#94a3b8', fontWeight: '700' }}>
+                        {m.outsideDR > 0 ? `Rs. ${m.outsideDR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: '800', color: m.totalCR > 0 ? '#0f766e' : '#94a3b8' }}>
+                        {m.totalCR > 0 ? `Rs. ${m.totalCR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: '800', color: m.totalDR > 0 ? '#991b1b' : '#94a3b8' }}>
+                        {m.totalDR > 0 ? `Rs. ${m.totalDR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: '900', color: m.closingBalance >= 0 ? '#0f172a' : '#dc2626' }}>
+                        {m.closingBalance < 0 ? `-Rs. ${Math.abs(m.closingBalance).toLocaleString('en-IN')}` : `Rs. ${m.closingBalance.toLocaleString('en-IN')}`}
+                      </td>
+                    </tr>
                   ))}
-                </tr>
-              </thead>
-              <tbody>
-                {reportData.monthlyStats && reportData.monthlyStats.map((item, idx) => (
-                  <tr key={idx}>
-                    <td style={{ fontWeight: '700' }}>{idx + 1}</td>
-                    <td style={{ fontWeight: '800' }}>{item.monthName || item.monthEn || `Month ${idx + 1}`}</td>
-                    <td style={{ color: '#15803d', fontWeight: '900' }}>
-                      {item.totalCollection > 0 ? `Rs. ${item.totalCollection.toLocaleString('en-IN')}` : '-'}
+                </tbody>
+                <tfoot>
+                  <tr style={{ backgroundColor: '#e2e8f0', fontWeight: '900', borderTop: '2px solid #94a3b8' }}>
+                    <td colSpan="2" style={{ textAlign: 'center', color: '#0f172a' }}>Total / Final Balance</td>
+                    <td style={{ textAlign: 'right', color: '#15803d' }}>
+                      Rs. {(partnerTotals.customerCollectionCR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#b91c1c' }}>
+                      Rs. {(partnerTotals.customerWithdrawDR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#1d4ed8' }}>
+                      Rs. {(partnerTotals.insideCR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#c2410c' }}>
+                      Rs. {(partnerTotals.insideDR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#7c3aed' }}>
+                      Rs. {(partnerTotals.outsideCR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#be123c' }}>
+                      Rs. {(partnerTotals.outsideDR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#0f766e' }}>
+                      Rs. {(partnerTotals.totalCR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#991b1b' }}>
+                      Rs. {(partnerTotals.totalDR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: (partnerTotals.closingBalance || 0) >= 0 ? '#0f172a' : '#dc2626', fontSize: '13.5px' }}>
+                      {(partnerTotals.closingBalance || 0) < 0
+                        ? `-Rs. ${Math.abs(partnerTotals.closingBalance || 0).toLocaleString('en-IN')}`
+                        : `Rs. ${(partnerTotals.closingBalance || 0).toLocaleString('en-IN')}`}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {/* TABLE 2: INDIVIDUAL PARTNER CR / DR SUMMARY */}
+          <div style={{ marginBottom: '32px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0b1f3a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>📊</span>
+                <span>2. Individual Partner CR / DR Summary — {selectedPartner}</span>
+              </h3>
+              <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b' }}>
+                Month-wise Opening Balance, Total CR, Total DR, Net Movement, and Closing Balance
+              </div>
+            </div>
+
+            <div className="passbook-table-container" style={{ overflowX: 'auto', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+              <table className="passbook-table">
+                <thead>
+                  <tr style={{ backgroundColor: '#1e3a8a', color: '#ffffff' }}>
+                    <th style={{ width: '50px', textAlign: 'center' }}>#</th>
+                    <th style={{ textAlign: 'left' }}>Month</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#334155' }}>Opening Balance</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#047857' }}>Total CR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#b91c1c' }}>Total DR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#0284c7' }}>Net Movement</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#0f172a' }}>Closing Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {partnerMonths.map((m, idx) => (
+                    <tr key={idx} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
+                      <td style={{ fontWeight: '700', textAlign: 'center', color: '#64748b' }}>{idx + 1}</td>
+                      <td style={{ fontWeight: '800', color: '#0f172a' }}>{m.monthName}</td>
+                      <td style={{ textAlign: 'right', fontWeight: '700', color: m.openingBalance >= 0 ? '#334155' : '#dc2626' }}>
+                        {m.openingBalance < 0 ? `-Rs. ${Math.abs(m.openingBalance).toLocaleString('en-IN')}` : `Rs. ${m.openingBalance.toLocaleString('en-IN')}`}
+                      </td>
+                      <td style={{ textAlign: 'right', color: '#15803d', fontWeight: '800' }}>
+                        {m.totalCR > 0 ? `Rs. ${m.totalCR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', color: '#b91c1c', fontWeight: '800' }}>
+                        {m.totalDR > 0 ? `Rs. ${m.totalDR.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: '800', color: m.netMovement >= 0 ? '#0284c7' : '#dc2626' }}>
+                        {m.netMovement < 0 ? `-Rs. ${Math.abs(m.netMovement).toLocaleString('en-IN')}` : (m.netMovement > 0 ? `+Rs. ${m.netMovement.toLocaleString('en-IN')}` : 'Rs. 0')}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: '900', color: m.closingBalance >= 0 ? '#0f172a' : '#dc2626' }}>
+                        {m.closingBalance < 0 ? `-Rs. ${Math.abs(m.closingBalance).toLocaleString('en-IN')}` : `Rs. ${m.closingBalance.toLocaleString('en-IN')}`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr style={{ backgroundColor: '#e2e8f0', fontWeight: '900', borderTop: '2px solid #94a3b8' }}>
+                    <td colSpan="2" style={{ textAlign: 'center', color: '#0f172a' }}>Annual Total / Balance</td>
+                    <td style={{ textAlign: 'right', color: '#334155' }}>
+                      Rs. {(partnerTotals.openingBalance || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#15803d' }}>
+                      Rs. {(partnerTotals.totalCR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: '#b91c1c' }}>
+                      Rs. {(partnerTotals.totalDR || 0).toLocaleString('en-IN')}
+                    </td>
+                    <td style={{ textAlign: 'right', color: (partnerTotals.netMovement || 0) >= 0 ? '#0284c7' : '#dc2626' }}>
+                      {(partnerTotals.netMovement || 0) < 0
+                        ? `-Rs. ${Math.abs(partnerTotals.netMovement || 0).toLocaleString('en-IN')}`
+                        : `+Rs. ${(partnerTotals.netMovement || 0).toLocaleString('en-IN')}`}
+                    </td>
+                    <td style={{ textAlign: 'right', color: (partnerTotals.closingBalance || 0) >= 0 ? '#0f172a' : '#dc2626', fontSize: '14px' }}>
+                      {(partnerTotals.closingBalance || 0) < 0
+                        ? `-Rs. ${Math.abs(partnerTotals.closingBalance || 0).toLocaleString('en-IN')}`
+                        : `Rs. ${(partnerTotals.closingBalance || 0).toLocaleString('en-IN')}`}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {/* ALL PARTNERS SUMMARY OVERVIEW COMPARISON */}
+          <div style={{ marginBottom: '32px', background: '#f8fafc', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
+            <h4 style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a', margin: '0 0 10px 0' }}>
+              👥 All Partners Year-End Financial Comparison Overview
+            </h4>
+            <div className="passbook-table-container" style={{ overflowX: 'auto' }}>
+              <table className="passbook-table">
+                <thead>
+                  <tr style={{ backgroundColor: '#334155', color: '#ffffff' }}>
+                    <th style={{ textAlign: 'left' }}>Referral Partner</th>
+                    <th style={{ textAlign: 'right' }}>Customer Collection CR</th>
+                    <th style={{ textAlign: 'right' }}>Customer Withdraw DR</th>
+                    <th style={{ textAlign: 'right' }}>Inside Net (CR - DR)</th>
+                    <th style={{ textAlign: 'right' }}>Outside Net (CR - DR)</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#047857' }}>Total CR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#b91c1c' }}>Total DR</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#0f172a' }}>Closing Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {coreReferrals.map(r => {
+                    const pRep = (reportData.partnerReports && reportData.partnerReports[r]) || { totals: {} };
+                    const t = pRep.totals || {};
+                    const isSelected = selectedPartner === r;
+                    const insideNet = (t.insideCR || 0) - (t.insideDR || 0);
+                    const outsideNet = (t.outsideCR || 0) - (t.outsideDR || 0);
+
+                    return (
+                      <tr
+                        key={r}
+                        onClick={() => setSelectedPartner(r)}
+                        style={{
+                          backgroundColor: isSelected ? '#eff6ff' : '#ffffff',
+                          cursor: 'pointer',
+                          fontWeight: isSelected ? '800' : 'normal'
+                        }}
+                      >
+                        <td style={{ fontWeight: '800', color: '#0f172a' }}>
+                          {r} {user.referral === r ? '★ (You)' : ''} {isSelected ? '◀ Selected' : ''}
+                        </td>
+                        <td style={{ textAlign: 'right', color: '#15803d' }}>
+                          Rs. {(t.customerCollectionCR || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td style={{ textAlign: 'right', color: '#b91c1c' }}>
+                          Rs. {(t.customerWithdrawDR || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td style={{ textAlign: 'right', color: insideNet >= 0 ? '#1d4ed8' : '#c2410c' }}>
+                          {insideNet < 0 ? `-Rs. ${Math.abs(insideNet).toLocaleString('en-IN')}` : `+Rs. ${insideNet.toLocaleString('en-IN')}`}
+                        </td>
+                        <td style={{ textAlign: 'right', color: outsideNet >= 0 ? '#7c3aed' : '#be123c' }}>
+                          {outsideNet < 0 ? `-Rs. ${Math.abs(outsideNet).toLocaleString('en-IN')}` : `+Rs. ${outsideNet.toLocaleString('en-IN')}`}
+                        </td>
+                        <td style={{ textAlign: 'right', fontWeight: '800', color: '#047857' }}>
+                          Rs. {(t.totalCR || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td style={{ textAlign: 'right', fontWeight: '800', color: '#b91c1c' }}>
+                          Rs. {(t.totalDR || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td style={{ textAlign: 'right', fontWeight: '900', color: (t.closingBalance || 0) >= 0 ? '#0f172a' : '#dc2626' }}>
+                          {(t.closingBalance || 0) < 0
+                            ? `-Rs. ${Math.abs(t.closingBalance || 0).toLocaleString('en-IN')}`
+                            : `Rs. ${(t.closingBalance || 0).toLocaleString('en-IN')}`}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* TABLE 3: REFERRAL BREAKDOWN */}
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0b1f3a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span>📈</span>
+                <span>3. Referral Breakdown (Monthly Collections CR)</span>
+              </h3>
+              <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b' }}>
+                Partner-wise monthly chit collection distribution (Excludes Inside & Outside transfer funds)
+              </div>
+            </div>
+
+            <div className="passbook-table-container" style={{ overflowX: 'auto', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+              <table className="passbook-table">
+                <thead>
+                  <tr style={{ backgroundColor: '#1e40af', color: '#ffffff' }}>
+                    <th style={{ width: '50px', textAlign: 'center' }}>#</th>
+                    <th style={{ textAlign: 'left' }}>Month</th>
+                    <th style={{ textAlign: 'right', backgroundColor: '#047857', color: '#ffffff' }}>Total Collection (CR)</th>
+                    {coreReferrals.map(r => (
+                      <th
+                        key={r}
+                        style={{
+                          textAlign: 'right',
+                          backgroundColor: user.referral === r ? '#f59e0b' : '#2563eb',
+                          color: user.referral === r ? '#0b1f3a' : '#ffffff',
+                          fontWeight: '800'
+                        }}
+                      >
+                        {r} {user.referral === r ? '★ (You)' : ''}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(reportData.referralBreakdown || []).map((item, idx) => (
+                    <tr key={idx} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
+                      <td style={{ fontWeight: '700', textAlign: 'center', color: '#64748b' }}>{idx + 1}</td>
+                      <td style={{ fontWeight: '800', color: '#0f172a' }}>{item.monthName}</td>
+                      <td style={{ textAlign: 'right', color: item.totalCollection > 0 ? '#15803d' : '#94a3b8', fontWeight: '900' }}>
+                        {item.totalCollection > 0 ? `Rs. ${item.totalCollection.toLocaleString('en-IN')}` : '-'}
+                      </td>
+                      {coreReferrals.map(r => {
+                        const amount = (item.byPartner && item.byPartner[r]) || 0;
+                        const isMyRef = user.referral === r;
+                        return (
+                          <td
+                            key={r}
+                            style={{
+                              textAlign: 'right',
+                              color: amount > 0 ? (isMyRef ? '#b45309' : '#1d4ed8') : '#94a3b8',
+                              fontWeight: amount > 0 ? '700' : 'normal',
+                              backgroundColor: isMyRef ? '#fefce8' : 'transparent'
+                            }}
+                          >
+                            {amount > 0 ? `Rs. ${amount.toLocaleString('en-IN')}` : '-'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr style={{ backgroundColor: '#e2e8f0', fontWeight: '900', borderTop: '2px solid #94a3b8' }}>
+                    <td colSpan="2" style={{ textAlign: 'center', color: '#0f172a', fontSize: '14px' }}>Total Referral CR</td>
+                    <td style={{ textAlign: 'right', color: '#15803d', fontSize: '14px' }}>
+                      Rs. {(reportData.referralTotals?.totalCollection || 0).toLocaleString('en-IN')}
                     </td>
                     {coreReferrals.map(r => {
-                      const amount = item.referralSplit[r] || 0;
+                      const refSum = (reportData.referralTotals?.byPartner && reportData.referralTotals.byPartner[r]) || 0;
+                      const isMyRef = user.referral === r;
                       return (
-                        <td key={r} style={{ color: amount > 0 ? '#1d4ed8' : '#94a3b8', fontWeight: amount > 0 ? '700' : 'normal' }}>
-                          {amount > 0 ? `Rs. ${amount.toLocaleString('en-IN')}` : '-'}
+                        <td
+                          key={r}
+                          style={{
+                            textAlign: 'right',
+                            color: isMyRef ? '#b45309' : '#1d4ed8',
+                            fontSize: '14px',
+                            backgroundColor: isMyRef ? '#fef3c7' : 'transparent'
+                          }}
+                        >
+                          Rs. {refSum.toLocaleString('en-IN')}
                         </td>
                       );
                     })}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </tfoot>
+              </table>
+            </div>
           </div>
         </div>
       );
