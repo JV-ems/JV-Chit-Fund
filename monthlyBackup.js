@@ -118,8 +118,17 @@ async function generatePersonWiseBackupData() {
  * Generates individual balance sheet PDFs per customer and sends separate emails ONLY
  * to customers with a configured email address.
  */
-async function processMonthlyBackupEmail(force = false) {
+async function processMonthlyBackupEmail(force = false, targetMonthIndex = null) {
   const monthInfo = getCurrentChitFundMonthInfo();
+  if (targetMonthIndex !== null && targetMonthIndex !== undefined && !isNaN(parseInt(targetMonthIndex))) {
+    const idx = Math.max(0, Math.min(11, parseInt(targetMonthIndex)));
+    const monthNames = [
+      'October', 'November', 'December', 'January', 'February', 'March',
+      'April', 'May', 'June', 'July', 'August', 'September'
+    ];
+    monthInfo.chitMonthIdx = idx;
+    monthInfo.monthName = monthNames[idx] || `Month ${idx + 1}`;
+  }
 
   if (!force) {
     const alreadySent = await DB.isBackupSent(monthInfo.monthKey);
@@ -129,6 +138,7 @@ async function processMonthlyBackupEmail(force = false) {
     }
   }
 
+  await DB.initDatabase();
   const report = await generatePersonWiseBackupData();
   console.log(`[MonthlyBackup] Compiled balance sheet backup for ${report.totalCustomers} customers (${monthInfo.monthName} ${monthInfo.year})`);
 
@@ -150,7 +160,7 @@ async function processMonthlyBackupEmail(force = false) {
     });
   }
 
-  // Identify all unique persons/customers
+  // Identify all unique persons/customers (preserving existing recipient configuration)
   const allPersonKeys = Array.from(new Set([
     ...CORE_REFERRALS,
     ...Object.keys(CUSTOMER_EMAIL_MAP)
@@ -159,13 +169,6 @@ async function processMonthlyBackupEmail(force = false) {
   for (const personKey of allPersonKeys) {
     const toEmail = getCustomerEmail(personKey);
 
-    // Filter customer account records for this specific person/referral only
-    const personAccounts = report.customerBackups.filter(c => 
-      c.referral === personKey || 
-      c.name === personKey || 
-      (c.name && c.name.toLowerCase().includes(personKey.toLowerCase()))
-    );
-
     if (!toEmail) {
       console.log(`[MonthlyBackup] Customer '${personKey}' has no configured email address. Backup generated; email skipped.`);
       results.push({ person: personKey, emailSent: false, reason: 'No email configured' });
@@ -173,22 +176,36 @@ async function processMonthlyBackupEmail(force = false) {
     }
 
     try {
-      // 1. Generate individual balance sheet PDF for this customer ONLY
+      // 1. Fetch complete fresh monthly summary & CR transactions from MongoDB
+      const monthlySummary = await DB.getPartnerEmailMonthlyData(personKey, monthInfo.chitMonthIdx);
+
+      // 2. Generate complete 2-page PDF buffer (Page 1: Summary, Page 2: CR Transaction Details) before attaching
       const pdfBuffer = await generateCustomerBalanceSheetPDF({
         name: personKey,
         email: toEmail,
         monthInfo,
-        accounts: personAccounts
+        monthlySummary
       });
+
+      if (!pdfBuffer || pdfBuffer.length === 0) {
+        throw new Error(`Generated PDF for ${personKey} is empty`);
+      }
 
       const pdfFilename = `${personKey}_Balance_Sheet_${monthInfo.monthName}_${monthInfo.year}.pdf`;
       const subject = `JV Chit Fund - Monthly Balance Sheet - ${personKey} - ${monthInfo.monthName} ${monthInfo.year}`;
       const bodyText = `Dear ${personKey},\n\n` +
-        `Please find attached your individual monthly balance sheet report for ${monthInfo.monthName} ${monthInfo.year}.\n\n` +
-        `Summary Details:\n` +
-        `- Month: ${monthInfo.monthName} ${monthInfo.year} (${monthInfo.monthKey})\n` +
-        `- Customer / Partner Name: ${personKey}\n` +
-        `- Total Subscriptions/Accounts: ${personAccounts.length}\n\n` +
+        `Please find attached your 2-page monthly balance sheet PDF for ${monthInfo.monthName} ${monthInfo.year}.\n\n` +
+        `Summary Details (Page 1):\n` +
+        `- Month: ${monthInfo.monthName} ${monthInfo.year}\n` +
+        `- 1250 Scheme Total CR: Rs. ${Number(monthlySummary.scheme1250CR || 0).toLocaleString('en-IN')}\n` +
+        `- 2500 Scheme Total CR: Rs. ${Number(monthlySummary.scheme2500CR || 0).toLocaleString('en-IN')}\n` +
+        `- 5000 Scheme Total CR: Rs. ${Number(monthlySummary.scheme5000CR || 0).toLocaleString('en-IN')}\n` +
+        `- JV_1.0 CR: Rs. ${Number(monthlySummary.jv1CR || 0).toLocaleString('en-IN')}\n` +
+        `- Other CR: Rs. ${Number(monthlySummary.otherCR || 0).toLocaleString('en-IN')}\n` +
+        `- Total CR: Rs. ${Number(monthlySummary.totalCR || 0).toLocaleString('en-IN')}\n` +
+        `- Total DR: Rs. ${Number(monthlySummary.totalDR || 0).toLocaleString('en-IN')}\n` +
+        `- Closing Balance: Rs. ${Number(monthlySummary.closingBalance || 0).toLocaleString('en-IN')}\n\n` +
+        `Page 2 contains your complete month-wise CR transaction details (${(monthlySummary.crTransactions || []).length} entries).\n\n` +
         `This is an automated confidential backup email containing ONLY your balance sheet.\n\n` +
         `Best regards,\n` +
         `JV Chit Fund Management\n` +
@@ -208,7 +225,7 @@ async function processMonthlyBackupEmail(force = false) {
             }
           ]
         });
-        console.log(`[MonthlyBackup] Successfully sent separate balance sheet PDF email to ${personKey} <${toEmail}>`);
+        console.log(`[MonthlyBackup] Successfully sent 2-page balance sheet PDF email to ${personKey} <${toEmail}> (${pdfBuffer.length} bytes)`);
         results.push({ person: personKey, email: toEmail, pdfFilename, pdfSize: pdfBuffer.length, emailSent: true });
       } else {
         console.warn(`[MonthlyBackup] SMTP credentials not set. Compiled PDF (${pdfFilename}, ${pdfBuffer.length} bytes) for ${personKey} <${toEmail}> but skipped sending.`);

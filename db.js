@@ -132,12 +132,67 @@ const PersonalEntrySchema = new mongoose.Schema({
 
 PersonalEntrySchema.index({ user: 1, monthIndex: 1, type: 1 });
 
+const PartnerMonthlySummarySchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  version: { type: String, required: true },
+  partnerName: { type: String, required: true },
+  partnerLogin: { type: String, required: true },
+  monthIndex: { type: Number, required: true },
+  financialMonth: { type: String, required: true },
+  monthShort: { type: String, default: '' },
+  openingBalance: { type: Number, default: 0 },
+  customerCollectionCR: { type: Number, default: 0 },
+  insideCR: { type: Number, default: 0 },
+  outsideCR: { type: Number, default: 0 },
+  totalCR: { type: Number, default: 0 },
+  customerWithdrawDR: { type: Number, default: 0 },
+  insideDR: { type: Number, default: 0 },
+  outsideDR: { type: Number, default: 0 },
+  totalDR: { type: Number, default: 0 },
+  netMovement: { type: Number, default: 0 },
+  closingBalance: { type: Number, default: 0 },
+  lastUpdated: { type: Date, default: Date.now }
+}, { timestamps: true });
+
+PartnerMonthlySummarySchema.index({ version: 1, partnerName: 1, monthIndex: 1 }, { unique: true });
+
 const User = mongoose.model('User', UserSchema);
 const Customer = mongoose.model('Customer', CustomerSchema);
 const Transfer = mongoose.model('Transfer', TransferSchema);
 const Disbursal = mongoose.model('Disbursal', DisbursalSchema);
 const BackupLog = mongoose.model('BackupLog', BackupLogSchema);
 const PersonalEntry = mongoose.model('PersonalEntry', PersonalEntrySchema);
+const PartnerMonthlySummary = mongoose.model('PartnerMonthlySummary', PartnerMonthlySummarySchema);
+
+// Temporary performance cache (MongoDB remains source of truth; invalidated on any mutation)
+const _summaryCache = new Map();
+const CACHE_TTL_MS = 30000;
+
+function getCache(key) {
+  const hit = _summaryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > CACHE_TTL_MS) {
+    _summaryCache.delete(key);
+    return null;
+  }
+  return hit.val;
+}
+
+function setCache(key, val) {
+  _summaryCache.set(key, { val, ts: Date.now() });
+}
+
+function invalidateSummaryCache(version = null) {
+  if (!version) {
+    _summaryCache.clear();
+    return;
+  }
+  for (const k of _summaryCache.keys()) {
+    if (k.includes(version) || k.includes('Overall') || k.includes('PLSSV')) {
+      _summaryCache.delete(k);
+    }
+  }
+}
 
 // Simple secure hash
 function hashPassword(password) {
@@ -184,16 +239,27 @@ function generateCustomerIDs(version, schemeType, seqNo, dateInput = null) {
   return { mainCustomerId, shortCustomerId };
 }
 
-// Connect to MongoDB Atlas & Migrate JSON data if collections are empty
+// Connect to MongoDB Atlas & Migrate JSON data if collections are empty (runs once per process)
+let _dbInitialized = false;
+let _dbInitPromise = null;
+
 async function initDatabase() {
-  try {
-    if (mongoose.connection.readyState === 0) {
-      console.log('Connecting to MongoDB Atlas...');
-      await mongoose.connect(MONGO_URI, {
-        serverSelectionTimeoutMS: 15000
-      });
-      console.log('Connected to MongoDB Atlas!');
-    }
+  if (_dbInitialized && mongoose.connection.readyState === 1) {
+    return;
+  }
+  if (_dbInitPromise) {
+    return _dbInitPromise;
+  }
+
+  _dbInitPromise = (async () => {
+    try {
+      if (mongoose.connection.readyState === 0) {
+        console.log('Connecting to MongoDB Atlas...');
+        await mongoose.connect(MONGO_URI, {
+          serverSelectionTimeoutMS: 20000
+        });
+        console.log('Connected to MongoDB Atlas!');
+      }
 
     // 1. Migrate / Seed Admin & Users
     const userCount = await User.countDocuments();
@@ -296,10 +362,25 @@ async function initDatabase() {
       }
       console.log('Accounts data seeded successfully!');
     }
-  } catch (err) {
-    console.error('Failed to initialize MongoDB connection or migration:', err);
-    throw err;
-  }
+
+      // 4. Initialize Partner Monthly Summaries collection if empty
+      const summaryCount = await PartnerMonthlySummary.countDocuments();
+      if (summaryCount === 0) {
+        console.log('Initializing PartnerMonthlySummary collection in MongoDB...');
+        for (const ver of ['JV_1.0', 'JV_2.0', 'JV_3.0']) {
+          await DB.syncPartnerMonthlySummaries(ver);
+        }
+        console.log('PartnerMonthlySummary initialized!');
+      }
+      _dbInitialized = true;
+    } catch (err) {
+      _dbInitPromise = null;
+      console.error('Failed to initialize MongoDB connection or migration:', err);
+      throw err;
+    }
+  })();
+
+  return _dbInitPromise;
 }
 
 const DB = {
@@ -450,6 +531,7 @@ const DB = {
       });
     }
 
+    await this.syncPartnerMonthlySummaries(version);
     return newCustomer;
   },
 
@@ -473,65 +555,142 @@ const DB = {
 
     customer.markModified('payments');
     await customer.save();
+    await this.syncPartnerMonthlySummaries(version);
     return customer.toObject();
+  },
+
+  async hasCustomerWithdrawn(version, customerId) {
+    const customer = await Customer.findOne({ id: customerId, version }).lean();
+    const existingDisbursal = await Disbursal.findOne({ id: { $exists: true }, version, customerId }).lean();
+    return Boolean((customer && customer.withdrawal && customer.withdrawal.isWithdrawn) || existingDisbursal);
   },
 
   async updateWithdrawal(version, customerId, isWithdrawn, withdrawDate, disbursedBy = null, amount = 0) {
     const customer = await Customer.findOne({ id: customerId, version });
     if (!customer) return null;
 
+    const cleanDate = isWithdrawn ? (withdrawDate || new Date().toISOString().split('T')[0]) : null;
+    const cleanDisbursedBy = isWithdrawn ? (disbursedBy || customer.referral) : null;
+    const cleanAmount = isWithdrawn ? (parseFloat(amount) || 0) : 0;
+
     customer.withdrawal = {
       isWithdrawn: !!isWithdrawn,
-      withdrawDate: isWithdrawn ? (withdrawDate || new Date().toISOString().split('T')[0]) : null,
-      disbursedBy: isWithdrawn ? (disbursedBy || customer.referral) : null,
-      amount: isWithdrawn ? (amount || 0) : 0
+      withdrawDate: cleanDate,
+      disbursedBy: cleanDisbursedBy,
+      amount: cleanAmount
     };
 
     customer.markModified('withdrawal');
     await customer.save();
+
+    if (isWithdrawn) {
+      const existingDisb = await Disbursal.findOne({ version, customerId }).lean();
+      if (!existingDisb) {
+        const mIdx = getSchemeMonthFromDate(cleanDate, version);
+        await Disbursal.create({
+          id: `DISB_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          version,
+          monthIndex: (mIdx !== null && mIdx !== undefined) ? mIdx : 0,
+          customerId,
+          customerName: customer.name || '',
+          disbursedBy: cleanDisbursedBy,
+          amount: cleanAmount,
+          date: cleanDate,
+          notes: `Auction payout`,
+          createdAt: new Date().toISOString()
+        });
+      }
+    } else {
+      await Disbursal.deleteMany({ version, customerId });
+    }
+
+    await this.syncPartnerMonthlySummaries(version);
     return customer.toObject();
   },
 
-  async getCustomerAvailableBalance(version, customerId) {
+  async getPartnerAvailableBalance(version = 'JV_1.0', monthIndex = 0, partnerReferral) {
+    const targetVer = (!version || version === 'Overall') ? 'JV_1.0' : version;
+    const targetMIdx = Math.max(0, Math.min(11, parseInt(monthIndex || 0)));
+    const partner = (partnerReferral || 'PLSSV').trim();
+
+    // Always compute fresh from authoritative MongoDB records for validation accuracy
+    const summary = await this.getAccountsSummary(targetVer, targetMIdx, null, null, true);
+    const partnerBal = (summary.partnerBalances || []).find(p => p.referral === partner) || {
+      referral: partner,
+      openingBalance: 0,
+      collectionsCR: 0,
+      transfersIn: 0,
+      transfersOut: 0,
+      outsideCR: 0,
+      outsideDR: 0,
+      disbursalsDR: 0,
+      netCurrent: 0,
+      closingBalance: 0
+    };
+
+    const previousMonthClosingBalance = partnerBal.openingBalance || 0;
+    const customerCollectionCR = partnerBal.collectionsCR || 0;
+    const outsideCR = partnerBal.outsideCR || 0;
+    const outsideDR = partnerBal.outsideDR || 0;
+    const insideCR = (partnerBal.transfersIn || 0) - outsideCR;
+    const insideDR = (partnerBal.transfersOut || 0) - outsideDR;
+    const existingDisbursalsDR = partnerBal.disbursalsDR || 0;
+
+    // Net current month movement across collections, inside CR/DR, outside CR/DR, and already disbursed payouts
+    const currentMonthNetCollection = (customerCollectionCR + insideCR + outsideCR) - (insideDR + outsideDR + existingDisbursalsDR);
+    const availableBalance = previousMonthClosingBalance + currentMonthNetCollection;
+
+    const cfg = CHIT_CONFIGS[targetVer] || CHIT_CONFIGS['JV_1.0'] || {};
+    const monthName = (cfg.months && cfg.months[targetMIdx] && cfg.months[targetMIdx].name) || `Month ${targetMIdx + 1}`;
+
+    return {
+      version: targetVer,
+      monthIndex: targetMIdx,
+      monthName,
+      partner,
+      previousMonthClosingBalance,
+      currentMonthNetCollection,
+      availableBalance,
+      breakdown: {
+        customerCollectionCR,
+        insideCR,
+        insideDR,
+        outsideCR,
+        outsideDR,
+        existingDisbursalsDR
+      }
+    };
+  },
+
+  async getCustomerAvailableBalance(version, customerId, monthIndex = null, partnerReferral = null) {
     const customer = await Customer.findOne({ id: customerId, version }).lean() || await Customer.findOne({ id: customerId }).lean();
-    if (!customer) return { eligibleCollection: 0, outsideInward: 0, availableAmount: 0 };
-
-    const ver = customer.version || version || 'JV_1.0';
-    const config = CHIT_CONFIGS[ver] || CHIT_CONFIGS['JV_1.0'];
-    const scheme = (config.schemes && config.schemes[customer.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
-
-    let eligibleCollection = 0;
-    (customer.payments || []).forEach((p, idx) => {
-      if (p && p.isPaid) {
-        const amt = (p.amount && p.amount > 0) ? p.amount : ((scheme.monthlyPayable && scheme.monthlyPayable[idx]) || scheme.basePayable);
-        eligibleCollection += amt;
-      }
-    });
-
-    let outsideInward = 0;
-    const transfers = await Transfer.find({ version: ver, isOutside: true, entryType: 'CR' }).lean();
-    const cName = (customer.name || '').toLowerCase().trim();
-    const cId = (customer.id || '').toLowerCase().trim();
-    for (const t of transfers) {
-      const note = (t.notes || '').toLowerCase();
-      const party = (t.otherPartyName || t.otherSenderName || '').toLowerCase();
-      if ((cName && (party.includes(cName) || note.includes(cName))) || (cId && note.includes(cId))) {
-        outsideInward += (t.amount || 0);
-      }
+    if (!customer) {
+      return { eligibleCollection: 0, outsideInward: 0, availableAmount: 0, availableBalance: 0 };
     }
 
-    const availableAmount = eligibleCollection + outsideInward;
+    const ver = customer.version || version || 'JV_1.0';
+    const targetPartner = (partnerReferral && partnerReferral !== 'All' && partnerReferral !== 'admin')
+      ? partnerReferral
+      : customer.referral;
+    const today = new Date();
+    const fallbackIdx = (today.getMonth() + 1 - 10 + 12) % 12;
+    const targetMIdx = (monthIndex !== null && monthIndex !== undefined && !isNaN(parseInt(monthIndex)))
+      ? parseInt(monthIndex)
+      : fallbackIdx;
+
+    const partnerAvail = await this.getPartnerAvailableBalance(ver, targetMIdx, targetPartner);
     return {
       customer,
-      eligibleCollection,
-      outsideInward,
-      availableAmount
+      ...partnerAvail,
+      availableAmount: partnerAvail.availableBalance
     };
   },
 
   async deleteCustomer(version, customerId) {
     await Customer.deleteOne({ id: customerId, version });
     await User.deleteMany({ customerId });
+    await Disbursal.deleteMany({ version, customerId });
+    await this.syncPartnerMonthlySummaries(version);
     return true;
   },
 
@@ -568,17 +727,18 @@ const DB = {
     };
 
     await Transfer.create(newTransfer);
+    await this.syncPartnerMonthlySummaries(version);
     return newTransfer;
   },
 
   async deleteTransfer(transferId) {
+    const existing = await Transfer.findOne({ id: transferId }).lean();
     await Transfer.deleteOne({ id: transferId });
+    await this.syncPartnerMonthlySummaries(existing ? existing.version : 'JV_1.0');
     return true;
   },
 
   async recordDisbursal({ version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes }) {
-    await Disbursal.deleteMany({ version, customerId });
-    
     const newDisbursal = {
       id: `DISB_${Date.now()}_${Math.floor(Math.random()*1000)}`,
       version,
@@ -593,15 +753,26 @@ const DB = {
     };
 
     await Disbursal.create(newDisbursal);
-    await this.updateWithdrawal(version, customerId, true, newDisbursal.date, disbursedBy, newDisbursal.amount);
+    const customer = await Customer.findOne({ id: customerId, version });
+    if (customer) {
+      customer.withdrawal = {
+        isWithdrawn: true,
+        withdrawDate: newDisbursal.date,
+        disbursedBy: newDisbursal.disbursedBy,
+        amount: newDisbursal.amount
+      };
+      customer.markModified('withdrawal');
+      await customer.save();
+    }
+    await this.syncPartnerMonthlySummaries(version);
     return newDisbursal;
   },
 
   async deleteDisbursal(disbursalId) {
     const disb = await Disbursal.findOne({ id: disbursalId }).lean();
     if (disb) {
-      await this.updateWithdrawal(disb.version, disb.customerId, false, null, null, 0);
       await Disbursal.deleteOne({ id: disbursalId });
+      await this.updateWithdrawal(disb.version, disb.customerId, false, null, null, 0);
     }
     return true;
   },
@@ -641,17 +812,162 @@ const DB = {
       createdAt: new Date().toISOString()
     };
     await PersonalEntry.create(newEntry);
+    invalidateSummaryCache();
     return newEntry;
   },
 
   async deletePersonalEntry(id) {
     await PersonalEntry.deleteOne({ id });
+    invalidateSummaryCache();
     return true;
   },
 
+  // ==========================================
+  // PERSISTENT PARTNER MONTHLY SUMMARIES IN MONGODB
+  // ==========================================
+  async syncPartnerMonthlySummaries(version = 'JV_1.0', preloadedCustomers = null, preloadedAcc = null) {
+    const targetVer = (!version || version === 'Overall') ? 'JV_1.0' : version;
+    const config = CHIT_CONFIGS[targetVer] || CHIT_CONFIGS['JV_1.0'] || {};
+    const customers = preloadedCustomers || await this.getCustomers(targetVer);
+    const acc = preloadedAcc || await this.getAccountsData();
+    const transfers = (acc.transfers || []).filter(t => t.version === targetVer);
+    const disbursals = (acc.disbursals || []).filter(d => d.version === targetVer);
+
+    const CAL_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const startCal = config.startCalendarMonth || 10;
+    const numMonths = (config.months || []).length || 12;
+
+    const bulkOps = [];
+    const now = new Date();
+
+    CORE_REFERRALS.forEach(partner => {
+      let runningBalance = 0;
+
+      for (let m = 0; m < numMonths; m++) {
+        const openingBalance = runningBalance;
+
+        let customerCollectionCR = 0;
+        customers.forEach(c => {
+          if (c.referral !== partner) return;
+          const scheme = (config.schemes && config.schemes[c.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
+          (c.payments || []).forEach((payItem, payIdx) => {
+            if (payItem && payItem.isPaid) {
+              const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, targetVer) : payIdx;
+              const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
+              if (targetColIdx === m) {
+                const payable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable || 1000;
+                customerCollectionCR += payable;
+              }
+            }
+          });
+        });
+
+        const customerWithdrawDR = disbursals
+          .filter(d => d.monthIndex === m && d.disbursedBy === partner)
+          .reduce((sum, d) => sum + (d.amount || 0), 0);
+
+        const insideCR = transfers
+          .filter(t => t.monthIndex === m && t.toReferral === partner && t.fromReferral !== 'Others' && !t.isOutside && CORE_REFERRALS.includes(t.fromReferral))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        const insideDR = transfers
+          .filter(t => t.monthIndex === m && t.fromReferral === partner && t.toReferral !== 'Others' && !t.isOutside && CORE_REFERRALS.includes(t.toReferral))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        const outsideCR = transfers
+          .filter(t => t.monthIndex === m && t.toReferral === partner && (t.fromReferral === 'Others' || t.isOutside))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        const outsideDR = transfers
+          .filter(t => t.monthIndex === m && t.fromReferral === partner && (t.toReferral === 'Others' || t.isOutside))
+          .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+        const totalCR = customerCollectionCR + insideCR + outsideCR;
+        const totalDR = customerWithdrawDR + insideDR + outsideDR;
+        const netMovement = totalCR - totalDR;
+        const closingBalance = openingBalance + netMovement;
+        runningBalance = closingBalance;
+
+        const calIdx = (startCal - 1 + m) % 12;
+        const monthShort = CAL_MONTHS_SHORT[calIdx];
+        const financialMonth = (config.months && config.months[m] && config.months[m].name) || monthShort;
+        const docId = `${targetVer}_${partner}_M${m}`;
+
+        bulkOps.push({
+          updateOne: {
+            filter: { version: targetVer, partnerName: partner, monthIndex: m },
+            update: {
+              $set: {
+                id: docId,
+                version: targetVer,
+                partnerName: partner,
+                partnerLogin: partner,
+                monthIndex: m,
+                financialMonth,
+                monthShort,
+                openingBalance,
+                customerCollectionCR,
+                insideCR,
+                outsideCR,
+                totalCR,
+                customerWithdrawDR,
+                insideDR,
+                outsideDR,
+                totalDR,
+                netMovement,
+                closingBalance,
+                lastUpdated: now
+              }
+            },
+            upsert: true
+          }
+        });
+      }
+    });
+
+    if (bulkOps.length > 0) {
+      await PartnerMonthlySummary.bulkWrite(bulkOps);
+    }
+    invalidateSummaryCache(targetVer);
+    return true;
+  },
+
+  async getPartnerMonthlySummaries(version = 'JV_1.0', partnerName = null, monthIndex = null, forceFresh = false) {
+    const targetVer = (!version || version === 'Overall') ? 'JV_1.0' : version;
+    const cacheKey = `PMS_${targetVer}_${partnerName || 'ALL'}_${monthIndex !== null && monthIndex !== undefined ? monthIndex : 'ALL'}`;
+
+    if (!forceFresh) {
+      const cached = getCache(cacheKey);
+      if (cached) return cached;
+    } else {
+      await this.syncPartnerMonthlySummaries(targetVer);
+    }
+
+    const query = { version: targetVer };
+    if (partnerName && partnerName !== 'All') query.partnerName = partnerName;
+    if (monthIndex !== null && monthIndex !== undefined && !isNaN(parseInt(monthIndex))) {
+      query.monthIndex = parseInt(monthIndex);
+    }
+
+    let docs = await PartnerMonthlySummary.find(query).sort({ partnerName: 1, monthIndex: 1 }).lean();
+    if (docs.length === 0) {
+      await this.syncPartnerMonthlySummaries(targetVer);
+      docs = await PartnerMonthlySummary.find(query).sort({ partnerName: 1, monthIndex: 1 }).lean();
+    }
+
+    setCache(cacheKey, docs);
+    return docs;
+  },
+
   // Compute sequential carry-forward balances across months 0 to targetMonthIndex
-  async getAccountsSummary(version = 'JV_1.0', targetMonthIndex = 0, preloadedCustomers = null, preloadedAcc = null) {
+  async getAccountsSummary(version = 'JV_1.0', targetMonthIndex = 0, preloadedCustomers = null, preloadedAcc = null, forceFresh = false) {
     const targetMIdx = parseInt(targetMonthIndex);
+    const cacheKey = `ACC_SUM_${version}_${targetMIdx}`;
+    if (!forceFresh && !preloadedCustomers && !preloadedAcc) {
+      const cached = getCache(cacheKey);
+      if (cached) return cached;
+    }
+
     const config = CHIT_CONFIGS[version] || CHIT_CONFIGS['JV_1.0'] || CHIT_CONFIGS['JV_3.0'] || {};
     const customers = preloadedCustomers || await this.getCustomers(version);
     const acc = preloadedAcc || await this.getAccountsData();
@@ -794,7 +1110,7 @@ const DB = {
     const totalPartnerClosing = currentPartners.reduce((sum, p) => sum + (p.closingBalance || 0), 0);
     const isReconciled = Math.abs(totalPartnerClosing - currentStats.masterNetDifference) < 1;
 
-    return {
+    const result = {
       version,
       monthIndex: safeTargetMIdx,
       monthInfo: monthObj,
@@ -819,6 +1135,11 @@ const DB = {
       },
       monthlyComputedStats
     };
+
+    if (!preloadedCustomers && !preloadedAcc) {
+      setCache(cacheKey, result);
+    }
+    return result;
   },
 
   // Per-partner detailed breakdown across months and versions
@@ -1155,9 +1476,15 @@ const DB = {
   },
 
   // Master Accounts Summary: Consolidated across all partners & versions
-  async getMasterAccountsSummary(version = 'Overall', targetMonthIndex = 0) {
+  async getMasterAccountsSummary(version = 'Overall', targetMonthIndex = 0, forceFresh = false) {
     if (version && version !== 'Overall') {
-      return await this.getAccountsSummary(version, targetMonthIndex);
+      return await this.getAccountsSummary(version, targetMonthIndex, null, null, forceFresh);
+    }
+
+    const cacheKey = `MASTER_ACC_SUM_${targetMonthIndex}`;
+    if (!forceFresh) {
+      const cached = getCache(cacheKey);
+      if (cached) return cached;
     }
 
     const versions = ['JV_1.0', 'JV_2.0', 'JV_3.0'];
@@ -1224,7 +1551,7 @@ const DB = {
     const isReconciled = Math.abs(totalPartnerClosing - masterNetDifference) < 1;
     const outsideTransactions = allTransfers.filter(t => t.isOutside);
 
-    return {
+    const masterResult = {
       version: 'Overall',
       monthIndex: parseInt(targetMonthIndex),
       monthInfo: { name: `Month ${parseInt(targetMonthIndex) + 1}` },
@@ -1248,6 +1575,8 @@ const DB = {
         count: outsideTransactions.length
       }
     };
+    setCache(cacheKey, masterResult);
+    return masterResult;
   },
 
   // ==========================================
@@ -1543,6 +1872,407 @@ const DB = {
       totalAllCustomers,
       totalAllWithdrawn,
       partnerOverview: Object.values(partnerOverview)
+    };
+  },
+
+  // ==========================================
+  // PLSSV-ONLY PERSONAL MONTHLY BALANCE SHEET STATEMENT
+  // ==========================================
+  async getPLSSVMonthlyStatementData(monthIndex = 0) {
+    const mIdx = Math.max(0, Math.min(11, parseInt(monthIndex || 0)));
+    const cfg1 = CHIT_CONFIGS['JV_1.0'] || {};
+    const cfg3 = CHIT_CONFIGS['JV_3.0'] || cfg1;
+    const rawMonthName = (cfg1.months && cfg1.months[mIdx] && cfg1.months[mIdx].name) || `Month ${mIdx + 1}`;
+    const cleanMonthName = rawMonthName.split('(')[0].trim();
+
+    const [custs1, custs3, acc, personalEntries] = await Promise.all([
+      this.getCustomers('JV_1.0', 'All'),
+      this.getCustomers('JV_3.0', 'All'),
+      this.getAccountsData(),
+      this.getPersonalEntries('PLSSV', mIdx)
+    ]);
+
+    const plssvCusts1 = custs1.filter(c => c.referral === 'PLSSV');
+    const plssvCusts3 = custs3.filter(c => c.referral === 'PLSSV');
+    const hasSeparateJV3 = plssvCusts3.length > 0;
+
+    const computeSchemesForList = (list, cfg, ver) => {
+      const schemeKeys = ['1250', '2500', '5000'];
+      const breakdown = {};
+      schemeKeys.forEach(k => {
+        const schCfg = (cfg.schemes && cfg.schemes[k]) || { basePayable: parseInt(k, 10) };
+        const defaultRate = (schCfg.monthlyPayable && schCfg.monthlyPayable[mIdx]) || schCfg.basePayable || parseInt(k, 10);
+        breakdown[k] = {
+          scheme: k,
+          customerCount: 0,
+          monthlyPayable: defaultRate,
+          amount: 0
+        };
+      });
+
+      let total = 0;
+      list.forEach(c => {
+        const schKey = String(c.schemeType || '');
+        const schCfg = (cfg.schemes && cfg.schemes[schKey]) || (cfg.schemes && Object.values(cfg.schemes)[0]) || { basePayable: parseInt(schKey, 10) || 1000 };
+        (c.payments || []).forEach((payItem, payIdx) => {
+          if (payItem && payItem.isPaid) {
+            const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, ver) : payIdx;
+            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
+            if (targetColIdx === mIdx) {
+              const amt = (schCfg.monthlyPayable && schCfg.monthlyPayable[payIdx]) || schCfg.basePayable || parseInt(schKey, 10) || 1000;
+              total += amt;
+              if (breakdown[schKey]) {
+                breakdown[schKey].customerCount += 1;
+                breakdown[schKey].amount += amt;
+                breakdown[schKey].monthlyPayable = amt;
+              } else {
+                breakdown[schKey] = {
+                  scheme: schKey,
+                  customerCount: 1,
+                  monthlyPayable: amt,
+                  amount: amt
+                };
+              }
+            }
+          }
+        });
+      });
+
+      // Normalize effective monthly payable when customerCount > 0 so count * rate = amount cleanly
+      Object.values(breakdown).forEach(b => {
+        if (b.customerCount > 0 && b.customerCount * b.monthlyPayable !== b.amount) {
+          b.monthlyPayable = Math.round((b.amount / b.customerCount) * 100) / 100;
+        }
+      });
+
+      return { breakdown, total };
+    };
+
+    const jv1Stats = computeSchemesForList(plssvCusts1, cfg1, 'JV_1.0');
+    const jv3Stats = computeSchemesForList(plssvCusts3, cfg3, 'JV_3.0');
+
+    // Use JV_3.0 if JV_3.0 has customers; otherwise display active 1250/2500/5000 scheme breakdown from JV_1.0 without double-counting
+    const schemeSectionStats = hasSeparateJV3 ? jv3Stats : jv1Stats;
+    const totalJV3Collection = hasSeparateJV3 ? jv3Stats.total : jv1Stats.total;
+    const jv1Collection = jv1Stats.total;
+
+    const allTransfers = (acc.transfers || []).filter(t => t.monthIndex === mIdx);
+    const allDisbursals = (acc.disbursals || []).filter(d => d.monthIndex === mIdx);
+
+    // Other CR Entries: Inside CR + Outside CR + Personal Otherside Inward
+    const otherCREntries = [];
+    allTransfers.forEach(t => {
+      if (t.toReferral === 'PLSSV') {
+        const isOut = t.fromReferral === 'Others' || t.isOutside;
+        const desc = isOut
+          ? `Outside CR (${t.otherPartyName || t.otherSenderName || 'External'}${t.notes ? ' - ' + t.notes : ''})`
+          : `Received from ${t.fromReferral}${t.notes ? ' (' + t.notes + ')' : ''}`;
+        otherCREntries.push({
+          description: desc,
+          amount: t.amount || 0,
+          source: isOut ? 'OUTSIDE_CR' : 'INSIDE_CR',
+          date: t.date || ''
+        });
+      }
+    });
+
+    personalEntries.filter(e => e.type === 'OTHERSIDE_INWARD').forEach(e => {
+      otherCREntries.push({
+        description: e.reason || 'Otherside Inward',
+        amount: e.amount || 0,
+        source: 'PERSONAL_OTHERSIDE_INWARD',
+        date: e.date || ''
+      });
+    });
+
+    const otherCRTotal = otherCREntries.reduce((s, x) => s + (x.amount || 0), 0);
+    // Prevent double-counting when active 1250/2500/5000 customers live in JV_1.0
+    const totalCR = hasSeparateJV3
+      ? (jv3Stats.total + jv1Collection + otherCRTotal)
+      : (jv1Collection + otherCRTotal);
+
+    // Withdrawals (Disbursals disbursed by PLSSV)
+    const allCustMap = {};
+    [...custs1, ...custs3].forEach(c => { allCustMap[c.id] = c; });
+
+    const withdrawalEntries = [];
+    allDisbursals.forEach(d => {
+      if (d.disbursedBy === 'PLSSV') {
+        const c = allCustMap[d.customerId];
+        const schemeLabel = c ? `${c.schemeType} Scheme` : 'Chit Payout';
+        const partnerTag = c ? c.referral : 'PLSSV';
+        withdrawalEntries.push({
+          description: `${partnerTag} / ${d.customerName || (c && c.name) || d.customerId} (${schemeLabel})`,
+          amount: d.amount || 0,
+          date: d.date || ''
+        });
+      }
+    });
+    const withdrawalsTotal = withdrawalEntries.reduce((s, x) => s + (x.amount || 0), 0);
+
+    // Other DR Entries: Inside DR + Outside DR + Personal Expenses
+    const otherDREntries = [];
+    allTransfers.forEach(t => {
+      if (t.fromReferral === 'PLSSV') {
+        const isOut = t.toReferral === 'Others' || t.isOutside;
+        const desc = isOut
+          ? `Outside DR (${t.otherPartyName || t.otherRecipientName || 'External'}${t.notes ? ' - ' + t.notes : ''})`
+          : `Sent to ${t.toReferral}${t.notes ? ' (' + t.notes + ')' : ''}`;
+        otherDREntries.push({
+          description: desc,
+          amount: t.amount || 0,
+          source: isOut ? 'OUTSIDE_DR' : 'INSIDE_DR',
+          date: t.date || ''
+        });
+      }
+    });
+
+    personalEntries.filter(e => e.type === 'EXPENSE').forEach(e => {
+      otherDREntries.push({
+        description: e.reason || 'Personal Expense',
+        amount: e.amount || 0,
+        source: 'PERSONAL_EXPENSE',
+        date: e.date || ''
+      });
+    });
+
+    const otherDRTotal = otherDREntries.reduce((s, x) => s + (x.amount || 0), 0);
+    const totalDR = withdrawalsTotal + otherDRTotal;
+
+    // Opening balance / previous month carry-forward from PartnerMonthlySummary
+    const summaries = await this.getPartnerMonthlySummaries('JV_1.0', 'PLSSV', mIdx, true);
+    const prevSummary = summaries[0] || { openingBalance: 0 };
+    const previousClosingBalance = prevSummary.openingBalance || 0;
+    const personalOthersidePrev = 0; // Keep chit carry forward authoritative; track month net cleanly
+    const currentMonthNet = totalCR - totalDR;
+    const carriedClosingBalance = previousClosingBalance + currentMonthNet;
+
+    const fmt = (n) => Number(n || 0).toLocaleString('en-IN');
+    const lines = [];
+    lines.push(`${cleanMonthName} Month - PLSSV`);
+    lines.push('');
+    lines.push('CREDIT');
+    lines.push('');
+    lines.push(hasSeparateJV3 ? 'JV_3.0' : 'JV_3.0 (Active Schemes)');
+    ['1250', '2500', '5000'].forEach(k => {
+      const s = schemeSectionStats.breakdown[k] || { customerCount: 0, monthlyPayable: parseInt(k, 10), amount: 0 };
+      lines.push(`${k} Scheme: ${s.customerCount} × ${fmt(s.monthlyPayable)} = ${fmt(s.amount)}`);
+    });
+    lines.push('');
+    lines.push(`Total JV_3.0 Collection: ${fmt(totalJV3Collection)}`);
+    lines.push('');
+    lines.push('Overall CR');
+    lines.push(`JV_1.0: ${fmt(jv1Collection)}`);
+    lines.push('Other CR Entries:');
+    if (otherCREntries.length === 0) {
+      lines.push('None: 0');
+    } else {
+      otherCREntries.forEach(item => {
+        lines.push(`${item.description}: ${fmt(item.amount)}`);
+      });
+    }
+    lines.push('');
+    lines.push(`Total CR: ${fmt(totalCR)}`);
+    lines.push('');
+    lines.push('DEBIT');
+    lines.push('');
+    lines.push('Withdrawals:');
+    if (withdrawalEntries.length === 0) {
+      lines.push('None: 0');
+    } else {
+      withdrawalEntries.forEach(w => {
+        lines.push(`${w.description}: ${fmt(w.amount)}`);
+      });
+    }
+    lines.push('');
+    lines.push('Other DR Entries:');
+    if (otherDREntries.length === 0) {
+      lines.push('None: 0');
+    } else {
+      otherDREntries.forEach(d => {
+        lines.push(`${d.description}: ${fmt(d.amount)}`);
+      });
+    }
+    lines.push('');
+    lines.push(`Total DR: ${fmt(totalDR)}`);
+    lines.push('');
+    lines.push('FINAL BALANCE');
+    lines.push('');
+    lines.push(`CR: ${fmt(totalCR)}`);
+    lines.push(`DR: ${fmt(totalDR)}`);
+    lines.push(`Closing Balance: ${fmt(currentMonthNet)}`);
+    if (previousClosingBalance !== 0) {
+      lines.push('');
+      lines.push(`Previous Month Carry Forward: ${fmt(previousClosingBalance)}`);
+      lines.push(`${cleanMonthName} Closing Balance: ${fmt(carriedClosingBalance)}`);
+    } else {
+      lines.push('');
+      lines.push(`${cleanMonthName} Closing Balance: ${fmt(carriedClosingBalance)}`);
+    }
+    lines.push('');
+    lines.push('Thank You 🙏');
+
+    return {
+      monthIndex: mIdx,
+      monthName: cleanMonthName,
+      fullMonthLabel: rawMonthName,
+      hasSeparateJV3,
+      schemes: ['1250', '2500', '5000'].map(k => schemeSectionStats.breakdown[k]),
+      totalJV3Collection,
+      jv1Collection,
+      otherCREntries,
+      otherCRTotal,
+      totalCR,
+      withdrawalEntries,
+      withdrawalsTotal,
+      otherDREntries,
+      otherDRTotal,
+      totalDR,
+      previousClosingBalance,
+      currentMonthNet,
+      closingBalance: carriedClosingBalance,
+      statementText: lines.join('\n')
+    };
+  },
+
+  // ==========================================
+  // MONTHLY EMAIL PDF DATA BUILDER (PAGE 1 & PAGE 2)
+  // ==========================================
+  async getPartnerEmailMonthlyData(personKey, monthIndex = 0) {
+    const mIdx = Math.max(0, Math.min(11, parseInt(monthIndex || 0)));
+    const isCorePartner = CORE_REFERRALS.includes(personKey);
+    const cfg1 = CHIT_CONFIGS['JV_1.0'] || {};
+    const cfg3 = CHIT_CONFIGS['JV_3.0'] || cfg1;
+    const rawMonthName = (cfg1.months && cfg1.months[mIdx] && cfg1.months[mIdx].name) || `Month ${mIdx + 1}`;
+    const cleanMonthName = rawMonthName.split('(')[0].trim();
+
+    const [custs1, custs2, custs3, acc] = await Promise.all([
+      this.getCustomers('JV_1.0', 'All'),
+      this.getCustomers('JV_2.0', 'All'),
+      this.getCustomers('JV_3.0', 'All'),
+      this.getAccountsData()
+    ]);
+
+    const filterFn = (c) => isCorePartner
+      ? c.referral === personKey
+      : (c.name === personKey || (c.name && c.name.toLowerCase().includes(personKey.toLowerCase())) || c.shortCustomerId === personKey || c.mainCustomerId === personKey);
+
+    const pCusts1 = custs1.filter(filterFn);
+    const pCusts2 = custs2.filter(filterFn);
+    const pCusts3 = custs3.filter(filterFn);
+    const hasSeparateJV3 = pCusts3.length > 0;
+
+    let scheme1250CR = 0;
+    let scheme2500CR = 0;
+    let scheme5000CR = 0;
+    let jv1CR = 0;
+    let jv2CR = 0;
+    let jv3CR = 0;
+    const crTransactions = [];
+
+    const processCustomerList = (list, ver, cfg) => {
+      list.forEach(c => {
+        const schKey = String(c.schemeType || '');
+        const schCfg = (cfg.schemes && cfg.schemes[schKey]) || (cfg.schemes && Object.values(cfg.schemes)[0]) || { basePayable: parseInt(schKey, 10) || 1000 };
+        (c.payments || []).forEach((payItem, payIdx) => {
+          if (payItem && payItem.isPaid) {
+            const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, ver) : payIdx;
+            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
+            if (targetColIdx === mIdx) {
+              const amt = (schCfg.monthlyPayable && schCfg.monthlyPayable[payIdx]) || schCfg.basePayable || parseInt(schKey, 10) || 1000;
+              if (ver === 'JV_1.0') jv1CR += amt;
+              else if (ver === 'JV_2.0') jv2CR += amt;
+              else if (ver === 'JV_3.0') jv3CR += amt;
+
+              // Populate 1250/2500/5000 scheme totals without double-counting
+              if (ver === 'JV_3.0' || !hasSeparateJV3) {
+                if (schKey === '1250') scheme1250CR += amt;
+                else if (schKey === '2500') scheme2500CR += amt;
+                else if (schKey === '5000') scheme5000CR += amt;
+              }
+
+              crTransactions.push({
+                date: payItem.paidDate || '-',
+                customerName: c.name || '-',
+                scheme: `Rs. ${schKey}`,
+                description: `${ver.replace('_', ' ')} Installment (M${payIdx + 1})`,
+                amount: amt
+              });
+            }
+          }
+        });
+      });
+    };
+
+    processCustomerList(pCusts1, 'JV_1.0', cfg1);
+    processCustomerList(pCusts2, 'JV_2.0', CHIT_CONFIGS['JV_2.0'] || cfg1);
+    processCustomerList(pCusts3, 'JV_3.0', cfg3);
+
+    let otherCR = 0;
+    let totalDR = 0;
+    let openingBalance = 0;
+    let closingBalance = 0;
+
+    if (isCorePartner) {
+      const transfers = (acc.transfers || []).filter(t => t.monthIndex === mIdx);
+      transfers.forEach(t => {
+        if (t.toReferral === personKey) {
+          const isOut = t.fromReferral === 'Others' || t.isOutside;
+          const amt = t.amount || 0;
+          otherCR += amt;
+          crTransactions.push({
+            date: t.date || '-',
+            customerName: isOut ? (t.otherPartyName || t.otherSenderName || 'Outside Party') : t.fromReferral,
+            scheme: isOut ? 'Outside CR' : 'Inside CR',
+            description: t.notes || (isOut ? 'Outside Inward Receipt' : `Inter-partner transfer from ${t.fromReferral}`),
+            amount: amt
+          });
+        }
+      });
+
+      const summaries = await this.getPartnerMonthlySummaries('JV_1.0', personKey, mIdx, true);
+      const s = summaries[0];
+      if (s) {
+        openingBalance = s.openingBalance || 0;
+        totalDR = s.totalDR || 0;
+        closingBalance = s.closingBalance || 0;
+      }
+    } else {
+      // Customer-scoped DR
+      [...pCusts1, ...pCusts2, ...pCusts3].forEach(c => {
+        if (c.withdrawal && c.withdrawal.isWithdrawn) {
+          const wMIdx = c.withdrawal.withdrawDate ? getSchemeMonthFromDate(c.withdrawal.withdrawDate, c.version || 'JV_1.0') : 0;
+          if (wMIdx === mIdx) {
+            totalDR += (c.withdrawal.amount || 0);
+          }
+        }
+      });
+      closingBalance = jv1CR + jv2CR + jv3CR + otherCR - totalDR;
+    }
+
+    const totalCR = jv1CR + jv2CR + jv3CR + otherCR;
+    if (isCorePartner && openingBalance === 0 && closingBalance === 0 && (totalCR !== 0 || totalDR !== 0)) {
+      closingBalance = totalCR - totalDR;
+    }
+
+    crTransactions.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
+    return {
+      personKey,
+      monthIndex: mIdx,
+      monthName: cleanMonthName,
+      fullMonthLabel: rawMonthName,
+      scheme1250CR,
+      scheme2500CR,
+      scheme5000CR,
+      jv1CR,
+      otherCR,
+      totalCR,
+      totalDR,
+      openingBalance,
+      closingBalance,
+      accountCount: pCusts1.length + pCusts2.length + pCusts3.length,
+      crTransactions
     };
   }
 };

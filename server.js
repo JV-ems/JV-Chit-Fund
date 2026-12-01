@@ -200,21 +200,44 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { success: true, message: 'Payment updated', customer: updated });
       }
 
-      // Available Balance for Customer (Eligible Collections + Outside Inward)
+      // Partner Available Balance = Previous Month Closing Balance + Current Month Net Collection
+      if (pathname === '/api/partners/available-balance' && method === 'GET') {
+        const version = parsedUrl.query.version || 'JV_1.0';
+        const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
+        const partner = parsedUrl.query.partner || parsedUrl.query.referral || 'PLSSV';
+        const data = await DB.getPartnerAvailableBalance(version, monthIndex, partner);
+        return sendJSON(res, 200, { success: true, ...data });
+      }
+
+      // Available Balance for Withdrawal Validation (Partner Available Balance Formula)
       if (pathname === '/api/customers/available-balance' && method === 'GET') {
         const version = parsedUrl.query.version || 'JV_1.0';
         const customerId = parsedUrl.query.customerId;
-        if (!customerId) {
-          return sendJSON(res, 400, { success: false, message: 'CustomerId required' });
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const partner = parsedUrl.query.partner || parsedUrl.query.referral || null;
+        if (!customerId && !partner) {
+          return sendJSON(res, 400, { success: false, message: 'CustomerId or partner required' });
         }
-        const data = await DB.getCustomerAvailableBalance(version, customerId);
+        const data = customerId
+          ? await DB.getCustomerAvailableBalance(version, customerId, monthIndex, partner)
+          : await DB.getPartnerAvailableBalance(version, monthIndex || 0, partner);
         return sendJSON(res, 200, { success: true, ...data });
+      }
+
+      // Persistent Monthly Partner Summaries from MongoDB
+      if (pathname === '/api/partner-monthly-summaries' && method === 'GET') {
+        const version = parsedUrl.query.version || 'JV_1.0';
+        const partner = parsedUrl.query.partner || null;
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const forceFresh = parsedUrl.query.fresh === 'true';
+        const summaries = await DB.getPartnerMonthlySummaries(version, partner, monthIndex, forceFresh);
+        return sendJSON(res, 200, { success: true, summaries });
       }
 
       // 7. Update Auction Withdrawal
       if (pathname === '/api/withdrawals/update' && method === 'POST') {
         const body = await parseBody(req);
-        const { version, customerId, isWithdrawn, withdrawDate, disbursedBy, amount, partnerReferral, confirmNegativeBalance } = body;
+        const { version, monthIndex, customerId, isWithdrawn, withdrawDate, disbursedBy, amount, partnerReferral, confirmNegativeBalance } = body;
 
         if (!version || !customerId) {
           return sendJSON(res, 400, { success: false, message: 'Missing required fields' });
@@ -236,22 +259,43 @@ async function handleRequest(req, res) {
           }
         }
 
-        // Available balance validation
+        // Prevent duplicate withdrawal & validate partner available balance
         if (isWithdrawn) {
-          const { availableAmount, eligibleCollection, outsideInward } = await DB.getCustomerAvailableBalance(version, customerId);
-          const withdrawAmt = parseFloat(amount) || 0;
-          const remainingBalance = availableAmount - withdrawAmt;
+          const alreadyWithdrawn = await DB.hasCustomerWithdrawn(version, customerId);
+          if (alreadyWithdrawn) {
+            return sendJSON(res, 400, {
+              success: false,
+              duplicateWithdrawal: true,
+              message: `Duplicate withdrawal prevented: ${customer.name} already has a recorded withdrawal.`
+            });
+          }
 
-          if (remainingBalance < 0 && !confirmNegativeBalance) {
+          const { getSchemeMonthFromDate } = require('./chitConfig');
+          const inferredMonthIdx = (monthIndex !== undefined && monthIndex !== null && !isNaN(parseInt(monthIndex)))
+            ? parseInt(monthIndex)
+            : (getSchemeMonthFromDate(withdrawDate, version) ?? ((new Date().getMonth() + 1 - 10 + 12) % 12));
+          const partnerToCheck = (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin')
+            ? actingPartner
+            : (disbursedBy || customer.referral);
+
+          const balInfo = await DB.getPartnerAvailableBalance(version, inferredMonthIdx, partnerToCheck);
+          const withdrawAmt = parseFloat(amount) || 0;
+          const balanceAfter = balInfo.availableBalance - withdrawAmt;
+
+          if (balanceAfter < 0 && !confirmNegativeBalance) {
             return sendJSON(res, 400, {
               success: false,
               requiresConfirmation: true,
-              availableAmount,
-              eligibleCollection,
-              outsideInward,
+              partner: partnerToCheck,
+              previousMonthClosingBalance: balInfo.previousMonthClosingBalance,
+              currentMonthNetCollection: balInfo.currentMonthNetCollection,
+              availableBalance: balInfo.availableBalance,
+              availableAmount: balInfo.availableBalance,
+              breakdown: balInfo.breakdown,
               requestedAmount: withdrawAmt,
-              negativeBalance: Math.abs(remainingBalance),
-              message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds available balance of Rs. ${availableAmount}. Confirmation required.`
+              balanceAfter,
+              negativeBalance: Math.abs(balanceAfter),
+              message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds ${partnerToCheck}'s available balance of Rs. ${balInfo.availableBalance}. Confirmation required.`
             });
           }
         }
@@ -281,7 +325,8 @@ async function handleRequest(req, res) {
       if (pathname === '/api/accounts/summary' && method === 'GET') {
         const version = parsedUrl.query.version || 'JV_3.0';
         const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
-        const summary = await DB.getAccountsSummary(version, monthIndex);
+        const forceFresh = parsedUrl.query.fresh === 'true';
+        const summary = await DB.getAccountsSummary(version, monthIndex, null, null, forceFresh);
         return sendJSON(res, 200, { success: true, summary });
       }
 
@@ -320,7 +365,8 @@ async function handleRequest(req, res) {
       if (pathname === '/api/accounts/master-balance-sheet' && method === 'GET') {
         const version = parsedUrl.query.version || 'Overall';
         const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
-        const summary = await DB.getMasterAccountsSummary(version, monthIndex);
+        const forceFresh = parsedUrl.query.fresh === 'true';
+        const summary = await DB.getMasterAccountsSummary(version, monthIndex, forceFresh);
         return sendJSON(res, 200, { success: true, summary });
       }
 
@@ -358,21 +404,38 @@ async function handleRequest(req, res) {
           }
         }
 
-        // Available balance validation
-        const { availableAmount, eligibleCollection, outsideInward } = await DB.getCustomerAvailableBalance(version, customerId);
-        const withdrawAmt = parseFloat(amount) || 0;
-        const remainingBalance = availableAmount - withdrawAmt;
+        // Duplicate withdrawal prevention
+        const alreadyWithdrawn = await DB.hasCustomerWithdrawn(version, customerId);
+        if (alreadyWithdrawn) {
+          return sendJSON(res, 400, {
+            success: false,
+            duplicateWithdrawal: true,
+            message: `Duplicate withdrawal prevented: ${customer.name} already has a recorded withdrawal.`
+          });
+        }
 
-        if (remainingBalance < 0 && !confirmNegativeBalance) {
+        // Partner Available balance validation (Previous Month Closing + Current Month Net Collection)
+        const partnerToCheck = (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin')
+          ? actingPartner
+          : disbursedBy;
+        const balInfo = await DB.getPartnerAvailableBalance(version, parseInt(monthIndex), partnerToCheck);
+        const withdrawAmt = parseFloat(amount) || 0;
+        const balanceAfter = balInfo.availableBalance - withdrawAmt;
+
+        if (balanceAfter < 0 && !confirmNegativeBalance) {
           return sendJSON(res, 400, {
             success: false,
             requiresConfirmation: true,
-            availableAmount,
-            eligibleCollection,
-            outsideInward,
+            partner: partnerToCheck,
+            previousMonthClosingBalance: balInfo.previousMonthClosingBalance,
+            currentMonthNetCollection: balInfo.currentMonthNetCollection,
+            availableBalance: balInfo.availableBalance,
+            availableAmount: balInfo.availableBalance,
+            breakdown: balInfo.breakdown,
             requestedAmount: withdrawAmt,
-            negativeBalance: Math.abs(remainingBalance),
-            message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds available balance of Rs. ${availableAmount}. Confirmation required.`
+            balanceAfter,
+            negativeBalance: Math.abs(balanceAfter),
+            message: `Withdrawal amount of Rs. ${withdrawAmt} exceeds ${partnerToCheck}'s available balance of Rs. ${balInfo.availableBalance}. Confirmation required.`
           });
         }
 
@@ -420,26 +483,43 @@ async function handleRequest(req, res) {
       if ((pathname === '/api/cron/monthly-backup' || pathname === '/api/admin/trigger-backup') && (method === 'GET' || method === 'POST')) {
         const { processMonthlyBackupEmail } = require('./monthlyBackup');
         const force = parsedUrl.query.force === 'true';
-        const result = await processMonthlyBackupEmail(force);
+        const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
+        const result = await processMonthlyBackupEmail(force, monthIndex);
         return sendJSON(res, 200, { success: true, result });
       }
 
-      // 12. PLSSV Personal Collection & Expense Tracker
+      // 12. PLSSV Personal Collection & Expense Tracker + Copyable Monthly Statement (PLSSV ONLY)
+      if (pathname === '/api/plssv/monthly-statement' && method === 'GET') {
+        const reqUser = (parsedUrl.query.user || '').trim().toUpperCase();
+        if (reqUser !== 'PLSSV') {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: This statement is strictly restricted to PLSSV login only.' });
+        }
+        const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
+        const statement = await DB.getPLSSVMonthlyStatementData(monthIndex);
+        return sendJSON(res, 200, { success: true, statement });
+      }
+
       if (pathname === '/api/personal-tracker' && method === 'GET') {
-        const user = parsedUrl.query.user || 'PLSSV';
+        const user = (parsedUrl.query.user || '').trim();
+        if (user && user.toUpperCase() !== 'PLSSV') {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Personal tracker is restricted to PLSSV only.' });
+        }
         const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
-        const entries = await DB.getPersonalEntries(user, monthIndex);
+        const entries = await DB.getPersonalEntries('PLSSV', monthIndex);
         return sendJSON(res, 200, { success: true, entries });
       }
 
       if (pathname === '/api/personal-tracker' && method === 'POST') {
         const body = await parseBody(req);
         const { user, type, monthIndex, amount, reason, date } = body;
+        if (user && String(user).trim().toUpperCase() !== 'PLSSV') {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Personal tracker is restricted to PLSSV only.' });
+        }
         if (monthIndex === undefined || amount === undefined || !type) {
           return sendJSON(res, 400, { success: false, message: 'type, monthIndex and amount are required' });
         }
         const entry = await DB.addPersonalEntry({
-          user: user || 'PLSSV',
+          user: 'PLSSV',
           type,
           monthIndex,
           amount,

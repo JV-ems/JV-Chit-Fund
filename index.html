@@ -10,7 +10,8 @@
   <!-- Google Fonts: Inter & Noto Sans Tamil for full Tamil character rendering -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+Tamil:wght@400;500;600;700;800;900&display=swap"
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+Tamil:wght@400;500;600;700;800;900&display=swap"
     rel="stylesheet">
 
   <!-- Custom CSS -->
@@ -1451,7 +1452,7 @@
       useEffect(() => {
         const cacheKey = version || 'default';
         window.jvAdminCache = window.jvAdminCache || {};
-        
+
         if (window.jvAdminCache[cacheKey]) {
           setSummary(window.jvAdminCache[cacheKey].summary);
           setAllCustomers(window.jvAdminCache[cacheKey].customers);
@@ -1675,7 +1676,7 @@
           let oldestPendingMonthIndex = null;
           let oldestPendingMonthName = '';
           let totalRelevantDue = 0;
-          
+
           for (let i = 0; i <= selectedMonthIndex; i++) {
             const p = c.payments && c.payments[i];
             if (!p || !p.isPaid) {
@@ -2097,13 +2098,7 @@
 
       const finalBalance = openingBalance;
 
-      const pdfContainer = document.createElement('div');
-      pdfContainer.style.padding = '24px';
-      pdfContainer.style.fontFamily = "'Noto Sans Tamil', 'Inter', sans-serif";
-      pdfContainer.style.color = '#0b1f3a';
-      pdfContainer.style.background = '#ffffff';
-
-      pdfContainer.innerHTML = `
+      const customerHtmlContent = `
         <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; border-bottom: 2px solid #0b1f3a; padding-bottom: 12px;">
           <div>
             <h2 style="font-size: 22px; margin: 0; color: #0b1f3a; font-weight: 900;">JayanVijayan Chit Fund</h2>
@@ -2183,26 +2178,20 @@
         </div>
       `;
 
-      document.body.appendChild(pdfContainer);
-
       const opt = {
         margin: 10,
         filename: `${customer.name.replace(/[^a-zA-Z0-9_-]/g, '_')}_Balance_Sheet.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
       };
 
       if (window.html2pdf) {
-        window.html2pdf().set(opt).from(pdfContainer).save().then(() => {
-          if (pdfContainer.parentNode) document.body.removeChild(pdfContainer);
-        }).catch(e => {
+        renderOffscreenHTMLToPDF(customerHtmlContent, opt, 740).catch(e => {
           console.error(e);
-          if (pdfContainer.parentNode) document.body.removeChild(pdfContainer);
+          alert("Error generating customer PDF.");
         });
       } else {
-        alert("Generating PDF...");
-        if (pdfContainer.parentNode) document.body.removeChild(pdfContainer);
+        alert("PDF library not loaded.");
       }
     }
 
@@ -2234,7 +2223,7 @@
       filteredCustomers.forEach(c => {
         const scheme = (config.schemes && config.schemes[c.schemeType]) || (config.schemes && Object.values(config.schemes)[0]) || { basePayable: parseInt(c.schemeType) || 1000 };
         const payable = (scheme.monthlyPayable && scheme.monthlyPayable[currentChitIdx]) || scheme.basePayable || 1000;
-        
+
         currentEstimatedTotal += payable;
         schemeEstimates[c.schemeType] = (schemeEstimates[c.schemeType] || 0) + payable;
 
@@ -2453,14 +2442,35 @@
         { name: 'Month 9' }, { name: 'Month 10' }, { name: 'Month 11' }, { name: 'Month 12' }
       ];
 
-      const fetchMasterBalance = () => {
-        setIsLoading(true);
-        setSummary(null);
-        fetch(`/api/accounts/master-balance-sheet?version=${selectedVersion}&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`)
+      const fetchMasterBalance = (forceFresh = false) => {
+        const cacheKey = `jv_cache_master_${selectedVersion}_${selectedMonthIndex}`;
+        let hasCache = false;
+        if (!forceFresh) {
+          try {
+            const cachedRaw = sessionStorage.getItem(cacheKey);
+            if (cachedRaw) {
+              const cachedObj = JSON.parse(cachedRaw);
+              if (cachedObj && cachedObj.ts && (Date.now() - cachedObj.ts < 30000)) {
+                setSummary(cachedObj.summary);
+                setIsLoading(false);
+                hasCache = true;
+              }
+            }
+          } catch (e) {}
+        }
+        if (!hasCache) {
+          setIsLoading(true);
+          setSummary(null);
+        }
+        const freshQ = forceFresh ? `&fresh=true&_ts=${Date.now()}` : `&_ts=${Date.now()}`;
+        fetch(`/api/accounts/master-balance-sheet?version=${selectedVersion}&monthIndex=${selectedMonthIndex}${freshQ}`)
           .then(res => res.json())
           .then(data => {
             if (data.success) {
               setSummary(data.summary);
+              try {
+                sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), summary: data.summary }));
+              } catch (e) {}
             }
           })
           .catch(e => console.error(e))
@@ -2468,7 +2478,7 @@
       };
 
       useEffect(() => {
-        fetchMasterBalance();
+        fetchMasterBalance(false);
       }, [selectedVersion, selectedMonthIndex]);
 
       const handleDeleteTransfer = async (id) => {
@@ -2478,10 +2488,8 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ transferId: id })
         });
-        window.jvMasterAccountsCache = {};
-        window.jvAdminCache = {};
-        window.jvPartnerCache = {};
-        fetchMasterBalance();
+        invalidateJVCaches();
+        fetchMasterBalance(true);
       };
 
       const displayVerName = selectedVersion === 'Overall' ? 'Overall All-JV' : selectedVersion.replace('_', ' ');
@@ -2867,6 +2875,84 @@
     }
 
     // ==========================================
+    // CACHE & STABLE OFFSCREEN PDF HELPERS
+    // ==========================================
+    function invalidateJVCaches() {
+      window.jvMasterAccountsCache = {};
+      window.jvAdminCache = {};
+      window.jvPartnerCache = {};
+      try {
+        Object.keys(sessionStorage).forEach(k => {
+          if (k.startsWith('jv_cache_')) sessionStorage.removeItem(k);
+        });
+      } catch (e) {}
+    }
+
+    async function renderOffscreenHTMLToPDF(htmlContent, opt, widthPx = 740) {
+      if (!window.html2pdf) {
+        throw new Error("PDF export library not loaded");
+      }
+
+      const wrapper = document.createElement('div');
+      wrapper.id = 'jv-pdf-capture-wrapper';
+      wrapper.style.position = 'fixed';
+      wrapper.style.left = '-10000px';
+      wrapper.style.top = '0';
+      wrapper.style.width = `${widthPx}px`;
+      wrapper.style.maxWidth = `${widthPx}px`;
+      wrapper.style.pointerEvents = 'none';
+      wrapper.style.zIndex = '-1';
+      wrapper.style.background = '#ffffff';
+
+      const pdfContainer = document.createElement('div');
+      pdfContainer.id = 'jv-pdf-capture-root';
+      pdfContainer.style.width = `${widthPx}px`;
+      pdfContainer.style.maxWidth = `${widthPx}px`;
+      pdfContainer.style.boxSizing = 'border-box';
+      pdfContainer.style.padding = '18px 20px';
+      pdfContainer.style.fontFamily = "'Noto Sans Tamil', 'Inter', sans-serif";
+      pdfContainer.style.color = '#0b1f3a';
+      pdfContainer.style.background = '#ffffff';
+      pdfContainer.innerHTML = htmlContent;
+
+      wrapper.appendChild(pdfContainer);
+      document.body.appendChild(wrapper);
+
+      try {
+        if (document.fonts && document.fonts.ready) {
+          await document.fonts.ready;
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+        const mergedOpt = {
+          ...opt,
+          html2canvas: {
+            scale: 2,
+            useCORS: true,
+            logging: false,
+            scrollX: 0,
+            scrollY: 0,
+            windowWidth: widthPx,
+            ...(opt.html2canvas || {}),
+            onclone: (clonedDoc) => {
+              const clonedWrapper = clonedDoc.getElementById('jv-pdf-capture-wrapper');
+              if (clonedWrapper) {
+                clonedWrapper.style.position = 'static';
+                clonedWrapper.style.left = '0px';
+                clonedWrapper.style.top = '0px';
+              }
+            }
+          },
+          pagebreak: { mode: ['css', 'legacy'] }
+        };
+
+        await window.html2pdf().set(mergedOpt).from(pdfContainer).save();
+      } finally {
+        if (wrapper.parentNode) document.body.removeChild(wrapper);
+      }
+    }
+
+    // ==========================================
     // OVERALL MASTER MONTHLY BALANCE SHEET PDF (TALLY STYLE)
     // ==========================================
     async function downloadMasterBalanceSheetPDF(version = 'Overall', monthIndex = 0, monthLabel, summaryData) {
@@ -2874,32 +2960,27 @@
         return alert("PDF export library not loaded. Please check your connection.");
       }
 
-      let summary = summaryData;
-      if (!summary) {
-        try {
-          const res = await fetch(`/api/accounts/master-balance-sheet?version=${version}&monthIndex=${monthIndex}`);
-          const data = await res.json();
-          if (data.success) summary = data.summary;
-        } catch (e) {
-          console.error("Error fetching master balance sheet for PDF", e);
-        }
-      }
-
-      if (!summary) {
-        return alert("Unable to load balance sheet data for PDF generation.");
-      }
-
-      // Fetch customers for consolidated customer collections ledger
+      // Always fetch fresh non-cached data from MongoDB before PDF generation
+      let summary = null;
       let customers = [];
       try {
         const fetchVer = (version === 'Overall') ? 'JV_1.0' : version;
-        const cRes = await fetch(`/api/customers?version=${fetchVer}`);
-        const cData = await cRes.json();
-        if (cData.success && Array.isArray(cData.customers)) {
-          customers = cData.customers;
-        }
+        const ts = Date.now();
+        const [sumRes, cRes] = await Promise.all([
+          fetch(`/api/accounts/master-balance-sheet?version=${version}&monthIndex=${monthIndex}&fresh=true&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json()),
+          fetch(`/api/customers?version=${fetchVer}&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json())
+        ]);
+        if (sumRes.success && sumRes.summary) summary = sumRes.summary;
+        if (cRes.success && Array.isArray(cRes.customers)) customers = cRes.customers;
       } catch (e) {
-        console.error("Error fetching customers for PDF", e);
+        console.error("Error fetching fresh master balance sheet data for PDF", e);
+      }
+
+      if (!summary) {
+        summary = summaryData;
+      }
+      if (!summary) {
+        return alert("Unable to load balance sheet data from database for PDF generation.");
       }
 
       // Calculate paid and pending collection amount for each customer
@@ -2978,16 +3059,7 @@
         { desc: 'Outside Outward Debits (External Outflows)', cr: 0, dr: summary.outsideDR || 0 }
       ].filter(r => r.cr > 0 || r.dr > 0);
 
-      const pdfContainer = document.createElement('div');
-      pdfContainer.style.width = '740px';
-      pdfContainer.style.maxWidth = '740px';
-      pdfContainer.style.boxSizing = 'border-box';
-      pdfContainer.style.padding = '18px 20px';
-      pdfContainer.style.fontFamily = "'Noto Sans Tamil', 'Inter', sans-serif";
-      pdfContainer.style.color = '#0b1f3a';
-      pdfContainer.style.background = '#ffffff';
-
-      pdfContainer.innerHTML = `
+      const masterHtmlContent = `
         <!-- HEADER SECTION -->
         <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; border-bottom: 2px solid #0b1f3a; padding-bottom: 12px; gap: 16px;">
           <div style="flex: 1;">
@@ -3211,9 +3283,9 @@
               </thead>
               <tbody>
                 ${summary.outsideTransactions.map(t => {
-                  const isInward = t.fromReferral === 'Others';
-                  const partner = isInward ? t.toReferral : t.fromReferral;
-                  return `
+        const isInward = t.fromReferral === 'Others';
+        const partner = isInward ? t.toReferral : t.fromReferral;
+        return `
                     <tr style="border-top: 1px solid #ddd6fe;">
                       <td style="padding: 6px 6px; text-align: center; vertical-align: middle;">${t.date}</td>
                       <td style="padding: 6px 6px; font-weight: 700; text-align: left; vertical-align: middle;">👤 ${partner}</td>
@@ -3227,7 +3299,7 @@
                       </td>
                     </tr>
                   `;
-                }).join('')}
+      }).join('')}
               </tbody>
             </table>
           </div>
@@ -3255,8 +3327,8 @@
             </thead>
             <tbody>
               ${(summary.partnerBalances || []).map((p, idx) => {
-                const pPending = partnerPendingMap[p.referral] || 0;
-                return `
+        const pPending = partnerPendingMap[p.referral] || 0;
+        return `
                   <tr style="border-top: 1px solid #e2e8f0; background: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
                     <td style="padding: 6px 8px; font-weight: 800; color: #0b1f3a; border-right: 1px solid #e2e8f0; text-align: left; vertical-align: middle;">👤 ${p.referral}</td>
                     <td style="padding: 6px 8px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #e2e8f0; vertical-align: middle;">
@@ -3270,7 +3342,7 @@
                     </td>
                   </tr>
                 `;
-              }).join('')}
+      }).join('')}
               <tr style="border-top: 2px solid #059669; background: #ecfdf5; font-weight: 900;">
                 <td style="padding: 7px 8px; border-right: 1px solid #a7f3d0; text-align: left; vertical-align: middle;">
                   MASTER TOTAL
@@ -3295,32 +3367,54 @@
         </div>
       `;
 
-      document.body.appendChild(pdfContainer);
-
       const opt = {
         margin: [6, 6, 6, 6],
         filename: `JV_Master_Balance_Sheet_${version}_${monthLabel.replace(/ /g, '_')}.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, logging: false },
-        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
-        pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
       };
 
       try {
-        await window.html2pdf().set(opt).from(pdfContainer).save();
+        await renderOffscreenHTMLToPDF(masterHtmlContent, opt, 740);
       } catch (e) {
         console.error("PDF generation error:", e);
-      } finally {
-        if (pdfContainer.parentNode) document.body.removeChild(pdfContainer);
+        alert("Error generating Master Balance Sheet PDF. Please try again.");
       }
     }
 
     // ==========================================
     // INDIVIDUAL PARTNER BALANCE SHEET PDF
     // ==========================================
-    async function downloadPartnerBalanceSheetPDF(partnerName, version, monthLabel, myBalance, monthIndex = 0) {
+    async function downloadPartnerBalanceSheetPDF(partnerName, version, monthLabel, fallbackBalance, monthIndex = 0) {
       if (!window.html2pdf) {
         return alert("PDF export library not loaded. Please check your connection.");
+      }
+
+      // Always fetch fresh non-cached data from MongoDB before PDF generation
+      const fetchVer = (version === 'Overall') ? 'JV_1.0' : version;
+      let myBalance = null;
+      let partnerCustomers = [];
+      try {
+        const ts = Date.now();
+        const [sumRes, custRes] = await Promise.all([
+          fetch(`/api/accounts/summary?version=${fetchVer}&monthIndex=${monthIndex}&fresh=true&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json()),
+          fetch(`/api/customers?version=${fetchVer}&referral=${partnerName}&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json())
+        ]);
+        if (sumRes.success && sumRes.summary && Array.isArray(sumRes.summary.partnerBalances)) {
+          myBalance = sumRes.summary.partnerBalances.find(p => p.referral === partnerName) || null;
+        }
+        if (custRes.success && Array.isArray(custRes.customers)) {
+          partnerCustomers = custRes.customers;
+        }
+      } catch (e) {
+        console.error("Error fetching fresh partner data for PDF", e);
+      }
+
+      if (!myBalance) {
+        myBalance = fallbackBalance;
+      }
+      if (!myBalance) {
+        return alert("Unable to load partner balance sheet data from database for PDF generation.");
       }
 
       const finalBalance = myBalance.closingBalance || 0;
@@ -3335,19 +3429,6 @@
         { desc: 'Outside Outward Debits', cr: 0, dr: myBalance.outsideDR || 0 },
         { desc: 'Transfers Sent to Partners', cr: 0, dr: (myBalance.transfersOut || 0) - (myBalance.outsideDR || 0) }
       ].filter(r => r.cr > 0 || r.dr > 0);
-
-      // Fetch partner's customers for collections and pending collection dues
-      let partnerCustomers = [];
-      try {
-        const fetchVer = (version === 'Overall') ? 'JV_1.0' : version;
-        const res = await fetch(`/api/customers?version=${fetchVer}&referral=${partnerName}`);
-        const data = await res.json();
-        if (data.success && Array.isArray(data.customers)) {
-          partnerCustomers = data.customers;
-        }
-      } catch (e) {
-        console.error("Error fetching partner customers for PDF", e);
-      }
 
       const activeCfg = (window.CHIT_CONFIGS && (window.CHIT_CONFIGS[version] || window.CHIT_CONFIGS['JV_1.0'])) || {};
       const targetMonth = parseInt(monthIndex || 0);
@@ -3405,13 +3486,7 @@
 
       customerRows.sort((a, b) => (parseInt(a.sno) || 9999) - (parseInt(b.sno) || 9999));
 
-      const pdfContainer = document.createElement('div');
-      pdfContainer.style.padding = '24px';
-      pdfContainer.style.fontFamily = "'Noto Sans Tamil', 'Inter', sans-serif";
-      pdfContainer.style.color = '#0b1f3a';
-      pdfContainer.style.background = '#ffffff';
-
-      pdfContainer.innerHTML = `
+      const partnerHtmlContent = `
         <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; border-bottom: 2px solid #0b1f3a; padding-bottom: 12px;">
           <div>
             <h2 style="font-size: 22px; margin: 0; color: #0b1f3a; font-weight: 900;">JayanVijayan Chit Fund</h2>
@@ -3569,23 +3644,18 @@
         </div>
       `;
 
-      document.body.appendChild(pdfContainer);
-
       const opt = {
         margin: [8, 8, 8, 8],
         filename: `${partnerName}_Balance_Sheet_${monthLabel.replace(/ /g, '_')}.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true },
-        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
-        pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
       };
 
       try {
-        await window.html2pdf().set(opt).from(pdfContainer).save();
+        await renderOffscreenHTMLToPDF(partnerHtmlContent, opt, 740);
       } catch (e) {
         console.error("Partner PDF generation error:", e);
-      } finally {
-        if (pdfContainer.parentNode) document.body.removeChild(pdfContainer);
+        alert("Error generating Partner Balance Sheet PDF. Please try again.");
       }
     }
 
@@ -3608,22 +3678,47 @@
       const [transferDate, setTransferDate] = useState(new Date().toISOString().split('T')[0]);
       const [transferMsg, setTransferMsg] = useState('');
 
-      const fetchSummary = () => {
-        setIsLoading(true);
+      const fetchSummary = (forceFresh = false) => {
+        const cacheKey = `jv_cache_partner_${version}_${partnerName}_${selectedMonthIndex}`;
+        if (!forceFresh) {
+          try {
+            const cachedRaw = sessionStorage.getItem(cacheKey);
+            if (cachedRaw) {
+              const cachedObj = JSON.parse(cachedRaw);
+              if (cachedObj && cachedObj.ts && (Date.now() - cachedObj.ts < 30000)) {
+                setSummary(cachedObj.summary);
+                setBreakdown(cachedObj.breakdown);
+                setIsLoading(false);
+              }
+            }
+          } catch (e) {}
+        }
+
+        if (!summary || forceFresh) setIsLoading(true);
+        const freshQ = forceFresh ? `&fresh=true&_ts=${Date.now()}` : `&_ts=${Date.now()}`;
         Promise.all([
-          fetch(`/api/accounts/summary?version=${version}&monthIndex=${selectedMonthIndex}`).then(r => r.json()),
-          fetch(`/api/accounts/partner-breakdown?partner=${partnerName}&version=${version}`).then(r => r.json())
+          fetch(`/api/accounts/summary?version=${version}&monthIndex=${selectedMonthIndex}${freshQ}`).then(r => r.json()),
+          fetch(`/api/accounts/partner-breakdown?partner=${partnerName}&version=${version}&_ts=${Date.now()}`).then(r => r.json())
         ])
           .then(([summaryData, breakdownData]) => {
             if (summaryData.success) setSummary(summaryData.summary);
             if (breakdownData.success) setBreakdown(breakdownData.breakdown);
+            if (summaryData.success && breakdownData.success) {
+              try {
+                sessionStorage.setItem(cacheKey, JSON.stringify({
+                  ts: Date.now(),
+                  summary: summaryData.summary,
+                  breakdown: breakdownData.breakdown
+                }));
+              } catch (e) {}
+            }
           })
           .catch(e => console.error(e))
           .finally(() => setIsLoading(false));
       };
 
       useEffect(() => {
-        fetchSummary();
+        fetchSummary(false);
       }, [version, selectedMonthIndex]);
 
       const handleAddEntry = async (e) => {
@@ -3666,10 +3761,8 @@
             setTransferAmount('');
             setTransferNotes('');
             setOutsidePersonName('');
-            window.jvMasterAccountsCache = {};
-            window.jvAdminCache = {};
-            window.jvPartnerCache = {};
-            fetchSummary();
+            invalidateJVCaches();
+            fetchSummary(true);
             setTimeout(() => setTransferMsg(''), 3500);
           }
         } catch (e) {
@@ -3684,10 +3777,8 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ transferId: id })
         });
-        window.jvMasterAccountsCache = {};
-        window.jvAdminCache = {};
-        window.jvPartnerCache = {};
-        fetchSummary();
+        invalidateJVCaches();
+        fetchSummary(true);
       };
 
       const myBalance = summary ? (summary.partnerBalances.find(p => p.referral === partnerName) || {}) : {};
@@ -4201,6 +4292,11 @@
     // 8. PLSSV PERSONAL COLLECTION & EXPENSE TRACKER
     // ==========================================
     function PLSSVPersonalTrackerView({ user, configs, version }) {
+      const isPLSSVUser = user && user.role === 'admin' && (String(user.username || '').toUpperCase() === 'PLSSV' || String(user.referral || '').toUpperCase() === 'PLSSV');
+      if (!isPLSSVUser) {
+        return <div style={{ padding: '40px', textAlign: 'center', color: '#dc2626', fontWeight: '800' }}>Access Restricted: Only available for PLSSV login.</div>;
+      }
+
       const activeCfg = (configs && (configs[version] || configs['JV_1.0'])) || window.CHIT_CONFIGS?.['JV_1.0'] || {};
       const monthsList = activeCfg.months || [
         { name: 'October (Oct)' }, { name: 'November (Nov)' }, { name: 'December (Dec)' },
@@ -4214,6 +4310,8 @@
       const [acEntries, setAcEntries] = useState([]);
       const [expenseEntries, setExpenseEntries] = useState([]);
       const [isLoading, setIsLoading] = useState(true);
+      const [monthlyStatement, setMonthlyStatement] = useState(null);
+      const [copySuccessMsg, setCopySuccessMsg] = useState('');
 
       // A/C Entry Form
       const [acAmount, setAcAmount] = useState('');
@@ -4240,9 +4338,10 @@
         setIsLoading(true);
         Promise.all([
           fetch(`/api/accounts/summary?version=JV_1.0&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`).then(r => r.json()),
-          fetch(`/api/personal-tracker?user=PLSSV&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`).then(r => r.json())
+          fetch(`/api/personal-tracker?user=PLSSV&monthIndex=${selectedMonthIndex}&_ts=${Date.now()}`).then(r => r.json()),
+          fetch(`/api/plssv/monthly-statement?monthIndex=${selectedMonthIndex}&user=PLSSV&_ts=${Date.now()}`).then(r => r.json())
         ])
-          .then(([accRes, trackerRes]) => {
+          .then(([accRes, trackerRes, stmtRes]) => {
             if (accRes.success && accRes.summary) {
               const p = (accRes.summary.partnerBalances || []).find(pb => pb.referral === 'PLSSV');
               setCollectionStats({
@@ -4255,9 +4354,35 @@
               setExpenseEntries(trackerRes.entries.filter(e => e.type === 'EXPENSE'));
               setOthersideEntries(trackerRes.entries.filter(e => e.type === 'OTHERSIDE_INWARD'));
             }
+            if (stmtRes.success && stmtRes.statement) {
+              setMonthlyStatement(stmtRes.statement);
+            }
           })
           .catch(e => console.error("Error loading PLSSV tracker:", e))
           .finally(() => setIsLoading(false));
+      };
+
+      const handleCopyStatement = async () => {
+        if (!monthlyStatement || !monthlyStatement.statementText) return;
+        const textToCopy = monthlyStatement.statementText;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(textToCopy);
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = textToCopy;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+          setCopySuccessMsg('✅ Statement copied to clipboard! Ready to paste in WhatsApp.');
+          setTimeout(() => setCopySuccessMsg(''), 3500);
+        } catch (copyErr) {
+          alert('Unable to copy automatically. Please select and copy from the preview box.');
+        }
       };
 
       useEffect(() => {
@@ -4922,6 +5047,83 @@
               </div>
             </div>
           </div>
+
+          {/* Section E: PLSSV Monthly Balance Sheet Copy Statement (WhatsApp Ready) */}
+          <div className="admin-card" style={{ marginTop: '22px', borderLeft: '4px solid #15803d', background: '#f0fdf4' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '14px' }}>
+              <div>
+                <h3 className="admin-title" style={{ fontSize: '18px', color: '#15803d', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                  <span>📋</span>
+                  <span>E. PLSSV Monthly Balance Sheet Copy Statement ({currentMonthName})</span>
+                </h3>
+                <p style={{ fontSize: '12px', color: '#475569', margin: '4px 0 0 0' }}>
+                  Auto-calculated from actual scheme payable rates, customer counts, JV_1.0, withdrawals, and Other CR/DR entries. Ready to paste into WhatsApp.
+                </p>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#ffffff', padding: '6px 12px', borderRadius: '8px', border: '1.5px solid #86efac' }}>
+                  <span style={{ fontSize: '12px', fontWeight: '800', color: '#0b1f3a' }}>Month:</span>
+                  <select
+                    value={selectedMonthIndex}
+                    onChange={e => setSelectedMonthIndex(parseInt(e.target.value))}
+                    style={{ border: 'none', background: 'transparent', fontWeight: '800', fontSize: '13px', color: '#15803d', cursor: 'pointer', outline: 'none' }}
+                  >
+                    {monthsList.map((mObj, idx) => (
+                      <option key={idx} value={idx}>
+                        M{idx + 1} - {mObj.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleCopyStatement}
+                  disabled={!monthlyStatement || !monthlyStatement.statementText}
+                  style={{
+                    background: '#15803d',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '10px 18px',
+                    borderRadius: '8px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    cursor: monthlyStatement ? 'pointer' : 'not-allowed',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  <span>📋</span>
+                  <span>Copy Statement</span>
+                </button>
+              </div>
+            </div>
+
+            {copySuccessMsg && (
+              <div style={{ padding: '10px 14px', background: '#dcfce7', color: '#166534', border: '1px solid #86efac', borderRadius: '8px', marginBottom: '12px', fontWeight: '800', fontSize: '13px' }}>
+                {copySuccessMsg}
+              </div>
+            )}
+
+            <pre style={{
+              background: '#ffffff',
+              border: '1.5px solid #bbf7d0',
+              borderRadius: '10px',
+              padding: '18px 20px',
+              fontFamily: "'Inter', 'Consolas', monospace",
+              fontSize: '13.5px',
+              lineHeight: '1.6',
+              color: '#0f172a',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              margin: 0,
+              boxShadow: 'inset 0 1px 3px rgba(0,0,0,0.04)'
+            }}>
+              {monthlyStatement ? monthlyStatement.statementText : 'Loading PLSSV monthly statement...'}
+            </pre>
+          </div>
         </div>
       );
     }
@@ -5449,25 +5651,37 @@
       const [withdrawDate, setWithdrawDate] = useState(new Date().toISOString().split('T')[0]);
       const [disbursedBy, setDisbursedBy] = useState(isPartnerAdmin ? user.referral : coreReferrals[0]);
       const [withdrawAmount, setWithdrawAmount] = useState(0);
-      const [custOutsideInward, setCustOutsideInward] = useState(0);
+      const [partnerBalInfo, setPartnerBalInfo] = useState({
+        previousMonthClosingBalance: 0,
+        currentMonthNetCollection: 0,
+        availableBalance: 0,
+        breakdown: {}
+      });
 
       const [isLoading, setIsLoading] = useState(false);
       const [msg, setMsg] = useState('');
 
+      const currentCustomer = customers.find(c => c.id === selectedCustId);
+      const activePartnerForBalance = isPartnerAdmin
+        ? user.referral
+        : (disbursedBy || (currentCustomer && currentCustomer.referral) || (filterReferral !== 'All' ? filterReferral : coreReferrals[0]));
+
       useEffect(() => {
-        if (!selectedCustId) {
-          setCustOutsideInward(0);
-          return;
-        }
-        fetch(`/api/customers/available-balance?version=${version}&customerId=${selectedCustId}`)
+        if (!activePartnerForBalance) return;
+        fetch(`/api/partners/available-balance?version=${version}&monthIndex=${selectedMonthIndex}&partner=${encodeURIComponent(activePartnerForBalance)}&_ts=${Date.now()}`, { cache: 'no-store' })
           .then(r => r.json())
           .then(d => {
             if (d.success) {
-              setCustOutsideInward(d.outsideInward || 0);
+              setPartnerBalInfo({
+                previousMonthClosingBalance: d.previousMonthClosingBalance || 0,
+                currentMonthNetCollection: d.currentMonthNetCollection || 0,
+                availableBalance: d.availableBalance || 0,
+                breakdown: d.breakdown || {}
+              });
             }
           })
-          .catch(() => setCustOutsideInward(0));
-      }, [selectedCustId, version]);
+          .catch(() => setPartnerBalInfo({ previousMonthClosingBalance: 0, currentMonthNetCollection: 0, availableBalance: 0, breakdown: {} }));
+      }, [activePartnerForBalance, selectedMonthIndex, selectedCustId, version, customers]);
 
       useEffect(() => {
         if (filteredCustomers.length > 0) {
@@ -5487,29 +5701,18 @@
         }
       }, [filterReferral, customers, selectedMonthIndex]);
 
-      const currentCustomer = customers.find(c => c.id === selectedCustId);
       const isAlreadyWithdrawn = Boolean(currentCustomer && currentCustomer.withdrawal && currentCustomer.withdrawal.isWithdrawn);
       const currentPayRecord = currentCustomer && currentCustomer.payments && currentCustomer.payments[selectedMonthIndex];
       const isAlreadyPaid = Boolean(currentPayRecord && currentPayRecord.isPaid);
 
-      // Customer available balance calculations for withdrawal validation
-      const scheme = (config.schemes && currentCustomer && config.schemes[currentCustomer.schemeType]) || 
-        (config.schemes && Object.values(config.schemes)[0]) || { basePayable: 1000 };
-
-      let eligibleCollection = 0;
-      if (currentCustomer && currentCustomer.payments) {
-        currentCustomer.payments.forEach((p, pIdx) => {
-          if (p && p.isPaid) {
-            const amt = (p.amount && p.amount > 0) ? p.amount : ((scheme.monthlyPayable && scheme.monthlyPayable[pIdx]) || scheme.basePayable);
-            eligibleCollection += amt;
-          }
-        });
-      }
-
-      const availableAmount = eligibleCollection + custOutsideInward;
+      // Partner available balance calculations for withdrawal validation:
+      // Available Balance = Previous Month Closing Balance + Current Month Net Collection
+      const prevMonthClosingBal = partnerBalInfo.previousMonthClosingBalance || 0;
+      const currentMonthNetCol = partnerBalInfo.currentMonthNetCollection || 0;
+      const availableAmount = partnerBalInfo.availableBalance || 0;
       const withdrawNum = parseFloat(withdrawAmount) || 0;
       const remainingBalance = availableAmount - withdrawNum;
-      const isNegativeBalance = isWithdraw && remainingBalance < 0;
+      const isNegativeBalance = isWithdraw && !isAlreadyWithdrawn && remainingBalance < 0;
       const negativeDeficit = Math.abs(remainingBalance);
 
       useEffect(() => {
@@ -5552,18 +5755,19 @@
           return;
         }
 
-        // 2. Withdrawal balance validation with mandatory confirmation popup if negative
+        // 2. Partner Available Balance validation with mandatory confirmation popup if negative
         if (isWithdraw && !isAlreadyWithdrawn) {
           if (remainingBalance < 0) {
-            const confirmMsg = 
-              `⚠️ WARNING: INSUFFICIENT CUSTOMER BALANCE\n\n` +
+            const confirmMsg =
+              `⚠️ WARNING: NEGATIVE PARTNER BALANCE AFTER WITHDRAWAL\n\n` +
+              `Partner: ${activePartnerForBalance}\n` +
               `Customer: ${currentCustomer.name}\n` +
-              `Eligible Collection Paid: Rs. ${eligibleCollection.toLocaleString('en-IN')}\n` +
-              `Outside Inward: Rs. ${custOutsideInward.toLocaleString('en-IN')}\n` +
-              `Total Available Balance: Rs. ${availableAmount.toLocaleString('en-IN')}\n` +
+              `Previous Month Closing Balance: Rs. ${prevMonthClosingBal.toLocaleString('en-IN')}\n` +
+              `Current Month Net Collection: Rs. ${currentMonthNetCol.toLocaleString('en-IN')}\n` +
+              `Partner Available Balance: Rs. ${availableAmount.toLocaleString('en-IN')}\n` +
               `Requested Withdrawal Amount: Rs. ${withdrawNum.toLocaleString('en-IN')}\n\n` +
-              `⚠️ This withdrawal will make the customer's balance negative by -Rs. ${negativeDeficit.toLocaleString('en-IN')}.\n\n` +
-              `Click OK to confirm and proceed with this withdrawal, or Cancel to abort.`;
+              `⚠️ Resulting Balance After Withdrawal: -Rs. ${negativeDeficit.toLocaleString('en-IN')}\n\n` +
+              `Click OK / Confirm to proceed and save this withdrawal, or Cancel to abort.`;
 
             const confirmed = window.confirm(confirmMsg);
             if (!confirmed) {
@@ -5593,56 +5797,33 @@
             }
           }
 
-          if (!isAlreadyWithdrawn && isWithdraw) {
+          if (!isAlreadyWithdrawn && isWithdraw && currentCustomer) {
             const effectiveDisbursedBy = isPartnerAdmin ? user.referral : disbursedBy;
-            const withRes = await fetch('/api/withdrawals/update', {
+            const disbRes = await fetch('/api/accounts/disbursals', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 version,
+                monthIndex: selectedMonthIndex,
                 customerId: selectedCustId,
-                isWithdrawn: isWithdraw,
-                withdrawDate,
+                customerName: currentCustomer.name,
                 disbursedBy: effectiveDisbursedBy,
                 amount: withdrawNum,
+                date: withdrawDate,
+                notes: `Auction payout for Month ${selectedMonthIndex + 1}`,
                 confirmNegativeBalance: true,
                 partnerReferral: isPartnerAdmin ? user.referral : null
               })
             });
-            const withData = await withRes.json();
-            if (!withData.success) {
-              throw new Error(withData.message || "Failed to update withdrawal");
-            }
-
-            if (currentCustomer) {
-              const disbRes = await fetch('/api/accounts/disbursals', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  version,
-                  monthIndex: selectedMonthIndex,
-                  customerId: selectedCustId,
-                  customerName: currentCustomer.name,
-                  disbursedBy: effectiveDisbursedBy,
-                  amount: withdrawNum,
-                  date: withdrawDate,
-                  notes: `Auction payout for Month ${selectedMonthIndex + 1}`,
-                  confirmNegativeBalance: true,
-                  partnerReferral: isPartnerAdmin ? user.referral : null
-                })
-              });
-              const disbData = await disbRes.json();
-              if (!disbData.success) {
-                throw new Error(disbData.message || "Failed to record disbursal");
-              }
+            const disbData = await disbRes.json();
+            if (!disbData.success) {
+              throw new Error(disbData.message || "Failed to record withdrawal");
             }
           }
 
           setMsg('Record updated successfully!');
           setIsEditingPayment(false);
-          window.jvMasterAccountsCache = {};
-          window.jvAdminCache = {};
-          window.jvPartnerCache = {};
+          invalidateJVCaches();
           if (refreshData) await refreshData();
 
           // After payment is saved, navigate to customer's passbook
@@ -5857,7 +6038,7 @@
                       />
                     </div>
 
-                    {/* Customer Available Balance Breakdown Card */}
+                    {/* Partner Available Balance Breakdown Card */}
                     <div style={{
                       marginTop: '8px',
                       padding: '12px',
@@ -5865,25 +6046,37 @@
                       background: '#ffffff',
                       border: `1.5px solid ${isNegativeBalance ? '#ef4444' : '#cbd5e1'}`
                     }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px', fontSize: '12px' }}>
+                      <div style={{ fontSize: '11px', fontWeight: '800', color: '#475569', textTransform: 'uppercase', marginBottom: '8px' }}>
+                        👤 Partner Available Balance ({activePartnerForBalance})
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px', fontSize: '12px' }}>
                         <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Eligible Collection:</span>
-                          <div style={{ fontWeight: '800', color: '#15803d', fontSize: '13px' }}>Rs. {eligibleCollection.toLocaleString('en-IN')}</div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Outside Inward:</span>
-                          <div style={{ fontWeight: '800', color: '#7c3aed', fontSize: '13px' }}>Rs. {custOutsideInward.toLocaleString('en-IN')}</div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Total Available:</span>
-                          <div style={{ fontWeight: '900', color: '#0f172a', fontSize: '14px' }}>Rs. {availableAmount.toLocaleString('en-IN')}</div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Remaining Balance:</span>
-                          <div style={{ fontWeight: '900', color: isNegativeBalance ? '#dc2626' : '#15803d', fontSize: '14px' }}>
-                            {isNegativeBalance ? `-Rs. ${negativeDeficit.toLocaleString('en-IN')}` : `Rs. ${remainingBalance.toLocaleString('en-IN')}`}
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Prev Month Closing:</span>
+                          <div style={{ fontWeight: '800', color: prevMonthClosingBal >= 0 ? '#0284c7' : '#dc2626', fontSize: '13px' }}>
+                            {prevMonthClosingBal < 0 ? `-Rs. ${Math.abs(prevMonthClosingBal).toLocaleString('en-IN')}` : `Rs. ${prevMonthClosingBal.toLocaleString('en-IN')}`}
                           </div>
                         </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Current Month Net:</span>
+                          <div style={{ fontWeight: '800', color: currentMonthNetCol >= 0 ? '#15803d' : '#dc2626', fontSize: '13px' }}>
+                            {currentMonthNetCol < 0 ? `-Rs. ${Math.abs(currentMonthNetCol).toLocaleString('en-IN')}` : `Rs. ${currentMonthNetCol.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Available Balance:</span>
+                          <div style={{ fontWeight: '900', color: availableAmount >= 0 ? '#0f172a' : '#dc2626', fontSize: '14px' }}>
+                            {availableAmount < 0 ? `-Rs. ${Math.abs(availableAmount).toLocaleString('en-IN')}` : `Rs. ${availableAmount.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
+                        <div>
+                          <span style={{ color: '#64748b', fontWeight: '600' }}>Balance After Withdraw:</span>
+                          <div style={{ fontWeight: '900', color: isNegativeBalance ? '#dc2626' : '#15803d', fontSize: '14px' }}>
+                            {remainingBalance < 0 ? `-Rs. ${Math.abs(remainingBalance).toLocaleString('en-IN')}` : `Rs. ${remainingBalance.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
+                      </div>
+                      <div style={{ marginTop: '6px', fontSize: '11px', color: '#64748b' }}>
+                        Includes Cust CR (Rs. {(partnerBalInfo.breakdown?.customerCollectionCR || 0).toLocaleString('en-IN')}), Inside CR/DR (+Rs. {(partnerBalInfo.breakdown?.insideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.insideDR || 0).toLocaleString('en-IN')}), Outside CR/DR (+Rs. {(partnerBalInfo.breakdown?.outsideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.outsideDR || 0).toLocaleString('en-IN')}), Existing Payouts (-Rs. {(partnerBalInfo.breakdown?.existingDisbursalsDR || 0).toLocaleString('en-IN')}).
                       </div>
 
                       {isNegativeBalance && (
@@ -5902,7 +6095,7 @@
                         }}>
                           <span>⚠️</span>
                           <span>
-                            <strong>Negative Balance Warning:</strong> This withdrawal exceeds available funds by <strong>Rs. {negativeDeficit.toLocaleString('en-IN')}</strong>. A confirmation popup will be shown upon clicking Save.
+                            <strong>Negative Balance Warning:</strong> This withdrawal makes {activePartnerForBalance}'s balance negative (-Rs. {negativeDeficit.toLocaleString('en-IN')}). A confirmation popup will be shown upon clicking Save.
                           </span>
                         </div>
                       )}
@@ -5994,7 +6187,7 @@
               <span>📋</span>
               <span>Chit Schemes & Plan Structure ({version.replace('_', ' ')})</span>
             </h3>
-            
+
             <div className="scheme-cards-grid">
               {config.schemes && Object.entries(config.schemes).map(([schemeKey, schemeObj]) => {
                 const monthlyPayableArr = schemeObj.monthlyPayable || [schemeObj.basePayable || 1000];
@@ -6010,13 +6203,13 @@
                       <div className="scheme-card-title">{schemeObj.name || `Rs. ${schemeKey} Plan`}</div>
                       <div className="scheme-badge">12 Installments</div>
                     </div>
-                    
+
                     <div className="scheme-card-body">
                       <div className="scheme-info-row">
                         <span className="scheme-label">Base Monthly Pay:</span>
                         <span className="scheme-val highlight">Rs. {Number(schemeObj.basePayable || schemeKey).toLocaleString('en-IN')}</span>
                       </div>
-                      
+
                       <div className="scheme-info-row">
                         <span className="scheme-label">Monthly Payable Range:</span>
                         <span className="scheme-val">Rs. {minPayable.toLocaleString('en-IN')} - Rs. {maxPayable.toLocaleString('en-IN')}</span>
@@ -6459,7 +6652,7 @@
         const paidCount = paidMonths.length;
         const totalMonths = 12;
         const isFullyPaid = paidCount >= 12;
-        
+
         const currentMonthIndex = getCurrentSchemeMonthIndex(c.version || 'JV_1.0');
         let oldestPendingMonthIndex = null;
         let oldestPendingMonthName = '';
@@ -6500,7 +6693,7 @@
       // Separate into Paid and Unpaid (Pending) based on dynamic logic
       const paidCustomers = processed.filter(c => c.isDynamicPaid);
       const unpaidCustomers = processed.filter(c => c.isDynamicPending);
-      
+
       unpaidCustomers.sort((a, b) => a.oldestPendingMonthIndex - b.oldestPendingMonthIndex);
 
       // Summary statistics
