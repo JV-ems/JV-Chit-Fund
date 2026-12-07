@@ -40,6 +40,33 @@
     // Toggle constant: Set to true when you wish to enable JV 2.0 and JV 3.0
     const ENABLE_FUTURE_VERSIONS = false;
 
+    // Attach authenticated user/role headers to API requests for backend access enforcement
+    (function setupJVFetchHeaders() {
+      if (window.__jvFetchWrapped) return;
+      window.__jvFetchWrapped = true;
+      const origFetch = window.fetch.bind(window);
+      window.fetch = function(input, init = {}) {
+        try {
+          const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+          if (urlStr.startsWith('/api/')) {
+            const saved = localStorage.getItem('jv_logged_user');
+            if (saved) {
+              const u = JSON.parse(saved);
+              const headers = new Headers((init && init.headers) || {});
+              if (u && (u.username || u.referral)) {
+                headers.set('X-JV-User', u.username || u.referral);
+              }
+              if (u && u.role) {
+                headers.set('X-JV-Role', u.role);
+              }
+              init = { ...init, headers };
+            }
+          }
+        } catch (e) {}
+        return origFetch(input, init);
+      };
+    })();
+
 
     // ==========================================
     // EXCEL EXPORT HELPER FUNCTIONS
@@ -348,10 +375,23 @@
       const isMasterAdmin = user && user.role === 'admin' && user.username === 'admin';
       const isPartnerAdmin = user && user.role === 'admin' && user.username !== 'admin';
       const isPLSSV = user && (user.username === 'PLSSV' || user.referral === 'PLSSV');
+      const isVaratha = isPartnerAdmin && String(user.referral || user.username || '').toUpperCase() === 'VARATHA';
 
       const [selectedVersion, setSelectedVersion] = useState(isMasterAdmin ? 'Overall' : 'JV_1.0');
-      const [currentTab, setCurrentTab] = useState(isMasterAdmin ? 'master_current_month' : 'passbook');
+      const [currentTab, setCurrentTab] = useState(
+        isMasterAdmin ? 'master_current_month' : (isVaratha ? 'payment_admin' : 'passbook')
+      );
       const [targetPassbookCustId, setTargetPassbookCustId] = useState(null);
+
+      // Enforce allowed tabs for Varatha (ONLY: payment_admin, accounts, add_customer, reports)
+      useEffect(() => {
+        if (isVaratha) {
+          const varathaAllowed = ['payment_admin', 'accounts', 'add_customer', 'reports'];
+          if (!varathaAllowed.includes(currentTab)) {
+            setCurrentTab('payment_admin');
+          }
+        }
+      }, [isVaratha, currentTab]);
 
       const [customers, setCustomers] = useState([]);
       const [isLoading, setIsLoading] = useState(false);
@@ -413,6 +453,9 @@
         if (loggedInUser.username === 'admin') {
           setSelectedVersion('Overall');
           setCurrentTab('master_current_month');
+        } else if (loggedInUser.role === 'admin' && String(loggedInUser.referral || loggedInUser.username || '').toUpperCase() === 'VARATHA') {
+          setSelectedVersion('JV_1.0');
+          setCurrentTab('payment_admin');
         } else {
           setSelectedVersion('JV_1.0');
           setCurrentTab('passbook');
@@ -513,7 +556,7 @@
 
           {/* Navigation Tabs based on Role */}
           <div className="tabs" style={{ marginBottom: '22px' }}>
-            {/* MASTER ADMIN TABS (Current Month, Overview, Partner Inspector, Master Accounts) */}
+            {/* MASTER ADMIN TABS (Current Month, Overview, Partner Inspector, Master Accounts, Auction Payout Control) */}
             {isMasterAdmin && (
               <>
                 <button
@@ -548,11 +591,54 @@
                 >
                   📒 JV Admin Balance Sheet
                 </button>
+                <button
+                  className={`tabbtn ${currentTab === 'admin_auction_payout' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('admin_auction_payout')}
+                  style={{
+                    background: currentTab === 'admin_auction_payout' ? '#b91c1c' : '#ffffff',
+                    color: currentTab === 'admin_auction_payout' ? '#ffffff' : '#b91c1c',
+                    border: '1.5px solid #b91c1c',
+                    fontWeight: '800'
+                  }}
+                >
+                  🏆 Auction Payout Control
+                </button>
               </>
             )}
 
-            {/* INDIVIDUAL REFERRAL PARTNER TABS */}
-            {isPartnerAdmin && (
+            {/* VARATHA PARTNER: STRICTLY ONLY 4 TABS */}
+            {isPartnerAdmin && isVaratha && (
+              <>
+                <button
+                  className={`tabbtn ${currentTab === 'payment_admin' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('payment_admin')}
+                >
+                  ✍️ Record Payment
+                </button>
+                <button
+                  className={`tabbtn ${currentTab === 'accounts' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('accounts')}
+                  style={{ background: currentTab === 'accounts' ? '#059669' : '#ffffff', color: currentTab === 'accounts' ? '#ffffff' : '#059669' }}
+                >
+                  📒 My Balance Sheet
+                </button>
+                <button
+                  className={`tabbtn ${currentTab === 'add_customer' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('add_customer')}
+                >
+                  ➕ Add Customer
+                </button>
+                <button
+                  className={`tabbtn ${currentTab === 'reports' ? 'active' : ''}`}
+                  onClick={() => setCurrentTab('reports')}
+                >
+                  📊 Scheme Report
+                </button>
+              </>
+            )}
+
+            {/* OTHER INDIVIDUAL REFERRAL PARTNERS TABS */}
+            {isPartnerAdmin && !isVaratha && (
               <>
                 <button
                   className={`tabbtn ${currentTab === 'passbook' ? 'active' : ''}`}
@@ -662,8 +748,18 @@
               />
             )}
 
-            {/* 3. PASSBOOK VIEW */}
-            {currentTab === 'passbook' && (
+            {/* 2C. MASTER AUCTION PAYOUT CONTROL */}
+            {currentTab === 'admin_auction_payout' && isMasterAdmin && (
+              <MasterAuctionPayoutControlView
+                configs={configs}
+                coreReferrals={coreReferrals}
+                version={selectedVersion}
+                onPayoutSuccess={loadCustomers}
+              />
+            )}
+
+            {/* 3. PASSBOOK VIEW (Blocked for Varatha) */}
+            {currentTab === 'passbook' && !isVaratha && (
               <CustomerPassbookView
                 user={user}
                 config={activeConfig}
@@ -684,7 +780,7 @@
                 coreReferrals={coreReferrals}
                 onCustomerAdded={() => {
                   loadCustomers();
-                  setCurrentTab('passbook');
+                  setCurrentTab(isVaratha ? 'payment_admin' : 'passbook');
                 }}
               />
             )}
@@ -700,8 +796,10 @@
                 refreshData={loadCustomers}
                 onPaymentSuccess={async (savedCustId) => {
                   await loadCustomers();
-                  setTargetPassbookCustId(savedCustId);
-                  setCurrentTab('passbook');
+                  if (!isVaratha) {
+                    setTargetPassbookCustId(savedCustId);
+                    setCurrentTab('passbook');
+                  }
                 }}
               />
             )}
@@ -716,8 +814,8 @@
               />
             )}
 
-            {/* 6B. MONTHLY COLLECTION DASHBOARD */}
-            {currentTab === 'collection_dashboard' && user.role === 'admin' && (
+            {/* 6B. MONTHLY COLLECTION DASHBOARD (Blocked for Varatha) */}
+            {currentTab === 'collection_dashboard' && user.role === 'admin' && !isVaratha && (
               <MonthlyCollectionDashboardView
                 user={user}
                 configs={configs}
@@ -745,8 +843,8 @@
               />
             )}
 
-            {/* 8. CUSTOMER PAID LIST STATUS */}
-            {currentTab === 'paid_status' && user.role === 'admin' && (
+            {/* 8. CUSTOMER PAID LIST STATUS (Blocked for Varatha) */}
+            {currentTab === 'paid_status' && user.role === 'admin' && !isVaratha && (
               <CustomerPaidListView
                 user={user}
                 config={activeConfig}
@@ -2875,6 +2973,394 @@
     }
 
     // ==========================================
+    // MASTER ADMIN: AUCTION PAYOUT CONTROL TAB
+    // ==========================================
+    function MasterAuctionPayoutControlView({ configs, coreReferrals, version, onPayoutSuccess }) {
+      const targetVer = (!version || version === 'Overall') ? 'JV_1.0' : version;
+      const activeCfg = (configs && (configs[targetVer] || configs['JV_1.0'])) || window.CHIT_CONFIGS?.['JV_1.0'] || {};
+      const monthsList = activeCfg.months || [];
+
+      const [selectedMonthIndex, setSelectedMonthIndex] = useState(() => getCurrentSchemeMonthIndex(targetVer));
+      const [searchQuery, setSearchQuery] = useState('');
+      const [customers, setCustomers] = useState([]);
+      const [selectedCustId, setSelectedCustId] = useState('');
+      const [payoutAmount, setPayoutAmount] = useState('');
+      const [payoutDate, setPayoutDate] = useState(new Date().toISOString().split('T')[0]);
+      const [payoutNotes, setPayoutNotes] = useState('');
+      const [partnerBalInfo, setPartnerBalInfo] = useState(null);
+      const [monthDisbursals, setMonthDisbursals] = useState([]);
+      const [isLoading, setIsLoading] = useState(true);
+      const [isSubmitting, setIsSubmitting] = useState(false);
+      const [msg, setMsg] = useState('');
+      const [err, setErr] = useState('');
+
+      const loadPayoutData = async () => {
+        setIsLoading(true);
+        try {
+          const ts = Date.now();
+          const [custRes, sumRes] = await Promise.all([
+            fetch(`/api/customers?version=${targetVer}&referral=Varatha&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json()),
+            fetch(`/api/accounts/summary?version=${targetVer}&monthIndex=${selectedMonthIndex}&fresh=true&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json())
+          ]);
+          if (custRes.success && Array.isArray(custRes.customers)) {
+            setCustomers(custRes.customers.filter(c => c.referral === 'Varatha'));
+          }
+          if (sumRes.success && sumRes.summary) {
+            setMonthDisbursals((sumRes.summary.disbursals || []).filter(d => d.disbursedBy === 'Varatha'));
+          }
+        } catch (e) {
+          console.error("Error loading auction payout control data:", e);
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      useEffect(() => {
+        loadPayoutData();
+      }, [targetVer, selectedMonthIndex]);
+
+      const filteredCustomers = customers.filter(c => {
+        if (c.referral !== 'Varatha') return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase().trim();
+          const matchName = (c.name || '').toLowerCase().includes(q);
+          const matchShortId = (c.shortCustomerId || '').toLowerCase().includes(q);
+          const matchMainId = (c.mainCustomerId || '').toLowerCase().includes(q);
+          const matchMobile = (c.mobile || '').toLowerCase().includes(q);
+          return matchName || matchShortId || matchMainId || matchMobile;
+        }
+        return true;
+      });
+
+      const selectedCustomer = customers.find(c => c.id === selectedCustId) || null;
+      const isAlreadyWithdrawn = Boolean(selectedCustomer && selectedCustomer.withdrawal && selectedCustomer.withdrawal.isWithdrawn);
+
+      useEffect(() => {
+        if (!selectedCustomer) {
+          setPartnerBalInfo(null);
+          return;
+        }
+        if (selectedCustomer.withdrawal && selectedCustomer.withdrawal.isWithdrawn) {
+          setPayoutAmount(selectedCustomer.withdrawal.amount || 0);
+          setPayoutDate(selectedCustomer.withdrawal.withdrawDate || new Date().toISOString().split('T')[0]);
+          setPayoutNotes('Already withdrawn');
+        } else {
+          const sc = (activeCfg.schemes && activeCfg.schemes[selectedCustomer.schemeType]) || (activeCfg.schemes && Object.values(activeCfg.schemes)[0]);
+          const defaultAmt = (sc && sc.received && sc.received[selectedMonthIndex]) || 0;
+          setPayoutAmount(defaultAmt);
+          setPayoutDate(new Date().toISOString().split('T')[0]);
+          setPayoutNotes(`Auction payout for Month ${selectedMonthIndex + 1}`);
+        }
+
+        fetch(`/api/partners/available-balance?version=${targetVer}&monthIndex=${selectedMonthIndex}&partner=${encodeURIComponent(selectedCustomer.referral)}&_ts=${Date.now()}`, { cache: 'no-store' })
+          .then(r => r.json())
+          .then(d => {
+            if (d.success) setPartnerBalInfo(d);
+          })
+          .catch(() => setPartnerBalInfo(null));
+      }, [selectedCustId, selectedMonthIndex, customers]);
+
+      const handleRecordPayout = async (e) => {
+        e.preventDefault();
+        if (isSubmitting || !selectedCustomer) return;
+        setMsg('');
+        setErr('');
+
+        if (selectedCustomer.referral !== 'Varatha') {
+          setErr('Forbidden: JV Admin Auction Payout Control is restricted to Varatha partner customers only.');
+          return;
+        }
+
+        if (isAlreadyWithdrawn) {
+          setErr(`Duplicate prevented: ${selectedCustomer.name} (${selectedCustomer.shortCustomerId || selectedCustomer.id}) already has an Auction Payout.`);
+          return;
+        }
+
+        const amt = parseFloat(payoutAmount) || 0;
+        if (amt <= 0) {
+          setErr('Please enter a valid payout amount greater than zero.');
+          return;
+        }
+
+        const avail = partnerBalInfo ? (partnerBalInfo.availableBalance || 0) : 0;
+        const balAfter = avail - amt;
+        if (partnerBalInfo && balAfter < 0) {
+          const confirmed = window.confirm(
+            `⚠️ NEGATIVE PARTNER BALANCE WARNING\n\n` +
+            `Partner: ${selectedCustomer.referral}\n` +
+            `Customer: ${selectedCustomer.name} (${selectedCustomer.shortCustomerId || selectedCustomer.id})\n` +
+            `Available Balance: ₹${avail.toLocaleString('en-IN')}\n` +
+            `Payout Amount: ₹${amt.toLocaleString('en-IN')}\n` +
+            `Resulting Balance: -₹${Math.abs(balAfter).toLocaleString('en-IN')}\n\n` +
+            `Click OK to confirm and record this Auction Payout.`
+          );
+          if (!confirmed) return;
+        }
+
+        setIsSubmitting(true);
+        try {
+          const res = await fetch('/api/admin/auction-payout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: targetVer,
+              monthIndex: selectedMonthIndex,
+              customerId: selectedCustomer.id,
+              customerName: selectedCustomer.name,
+              disbursedBy: 'Varatha',
+              amount: amt,
+              date: payoutDate,
+              notes: payoutNotes || `Auction payout for Month ${selectedMonthIndex + 1}`,
+              isMasterAdmin: true,
+              partnerReferral: 'admin',
+              confirmNegativeBalance: true
+            })
+          });
+          const data = await res.json();
+          if (!res.ok || !data.success) {
+            throw new Error(data.message || 'Failed to record auction payout');
+          }
+
+          setMsg(`Auction Payout of ₹${amt.toLocaleString('en-IN')} recorded for ${selectedCustomer.name} (${selectedCustomer.shortCustomerId || selectedCustomer.id}) under ${selectedCustomer.referral}!`);
+          invalidateJVCaches();
+          await loadPayoutData();
+          if (onPayoutSuccess) await onPayoutSuccess();
+        } catch (error) {
+          setErr(error.message || 'Error recording auction payout');
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      const handleDeletePayout = async (disb) => {
+        if (!confirm(`Delete/reverse Auction Payout for ${disb.customerName} (₹${(disb.amount || 0).toLocaleString('en-IN')})?`)) return;
+        try {
+          const res = await fetch('/api/accounts/disbursals', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ disbursalId: disb.id })
+          });
+          const data = await res.json();
+          if (!res.ok || !data.success) throw new Error(data.message || 'Delete failed');
+          invalidateJVCaches();
+          setMsg(`Reversed auction payout for ${disb.customerName}.`);
+          await loadPayoutData();
+          if (onPayoutSuccess) await onPayoutSuccess();
+        } catch (e) {
+          alert(e.message || 'Error reversing auction payout');
+        }
+      };
+
+      const monthName = (monthsList[selectedMonthIndex] && monthsList[selectedMonthIndex].name) || `Month ${selectedMonthIndex + 1}`;
+
+      return (
+        <div className="fade-in">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '20px' }}>
+            <div>
+              <h2 style={{ fontSize: '24px', fontWeight: '900', color: '#b91c1c', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                <span>🏆</span>
+                <span>JV Admin — Auction Payout Control ({targetVer.replace('_', ' ')})</span>
+              </h2>
+              <p style={{ fontSize: '13px', color: '#64748b', marginTop: '4px' }}>
+                Centralized admin control to record, verify, and manage Auction Payouts strictly for <strong>Varatha</strong> partner customers only.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#ffffff', padding: '6px 14px', borderRadius: '10px', border: '1.5px solid #cbd5e1' }}>
+              <span style={{ fontSize: '13px', fontWeight: '800', color: '#0b1f3a' }}>Month:</span>
+              <select
+                value={selectedMonthIndex}
+                onChange={e => setSelectedMonthIndex(parseInt(e.target.value))}
+                style={{ border: 'none', background: 'transparent', fontWeight: '800', fontSize: '13px', color: '#b91c1c', cursor: 'pointer', outline: 'none' }}
+              >
+                {monthsList.map((mObj, idx) => (
+                  <option key={idx} value={idx}>M{idx + 1} - {mObj.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {msg && <div style={{ padding: '12px 16px', background: '#dcfce7', color: '#15803d', borderRadius: '8px', marginBottom: '16px', fontWeight: '800' }}>✅ {msg}</div>}
+          {err && <div style={{ padding: '12px 16px', background: '#fee2e2', color: '#b91c1c', borderRadius: '8px', marginBottom: '16px', fontWeight: '800' }}>⚠️ {err}</div>}
+
+          <div className="admin-card" style={{ borderLeft: '5px solid #b91c1c', marginBottom: '24px' }}>
+            <h3 className="admin-title" style={{ color: '#0b1f3a', marginBottom: '14px' }}>🔍 Select Varatha Customer &amp; Record Auction Payout</h3>
+
+            <div className="form-grid" style={{ marginBottom: '16px' }}>
+              <div className="form-group">
+                <label>Partner Scope (Restricted):</label>
+                <input
+                  type="text"
+                  value="Varatha (Only)"
+                  disabled
+                  style={{ background: '#fef2f2', color: '#b91c1c', fontWeight: '800', border: '1.5px solid #fca5a5', cursor: 'not-allowed' }}
+                />
+              </div>
+              <div className="form-group">
+                <label>Search Varatha Customer (Name, ID like JV050, or Mobile):</label>
+                <input
+                  type="text"
+                  placeholder="Type JV050 or customer name..."
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="form-group" style={{ marginBottom: '16px' }}>
+              <label>Select Varatha Customer ({filteredCustomers.length} matches):</label>
+              <select value={selectedCustId} onChange={e => setSelectedCustId(e.target.value)}>
+                <option value="">-- Choose a Varatha Customer --</option>
+                {filteredCustomers.map(c => {
+                  const withdrawn = Boolean(c.withdrawal && c.withdrawal.isWithdrawn);
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {withdrawn ? '🔒 [WITHDRAWN] ' : '🟢 '}{c.shortCustomerId || c.id} — {c.name} ({c.referral} • ₹{c.schemeType})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            {selectedCustomer && (
+              <form onSubmit={handleRecordPayout} style={{ background: '#f8fafc', padding: '18px', borderRadius: '10px', border: '1.5px solid #cbd5e1' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px', marginBottom: '16px', background: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>CUSTOMER NAME</div>
+                    <div style={{ fontWeight: '900', color: '#0b1f3a', fontSize: '15px' }}>{selectedCustomer.name}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>CUSTOMER ID</div>
+                    <div style={{ fontWeight: '800', color: '#4f46e5', fontSize: '14px' }}>{selectedCustomer.shortCustomerId || selectedCustomer.mainCustomerId || selectedCustomer.id}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>PARTNER</div>
+                    <div style={{ fontWeight: '800', color: '#059669', fontSize: '14px' }}>{selectedCustomer.referral}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>SCHEME</div>
+                    <div style={{ fontWeight: '800', color: '#0b1f3a', fontSize: '14px' }}>₹{Number(selectedCustomer.schemeType || 0).toLocaleString('en-IN')}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>PAYOUT STATUS</div>
+                    <div style={{ fontWeight: '900', color: isAlreadyWithdrawn ? '#b91c1c' : '#15803d', fontSize: '14px' }}>
+                      {isAlreadyWithdrawn ? `Withdrawn (₹${Number(selectedCustomer.withdrawal?.amount || 0).toLocaleString('en-IN')})` : 'Eligible / Active'}
+                    </div>
+                  </div>
+                </div>
+
+                {partnerBalInfo && (
+                  <div style={{ marginBottom: '16px', padding: '10px 14px', background: '#eff6ff', borderRadius: '8px', border: '1px solid #bfdbfe', fontSize: '12.5px', display: 'flex', flexWrap: 'wrap', gap: '16px' }}>
+                    <span><strong>{selectedCustomer.referral} Prev Closing:</strong> ₹{(partnerBalInfo.previousMonthClosingBalance || 0).toLocaleString('en-IN')}</span>
+                    <span><strong>Curr Month Net:</strong> ₹{(partnerBalInfo.currentMonthNetCollection || 0).toLocaleString('en-IN')}</span>
+                    <span><strong>Partner Available Balance:</strong> <strong style={{ color: (partnerBalInfo.availableBalance || 0) >= 0 ? '#15803d' : '#b91c1c' }}>₹{(partnerBalInfo.availableBalance || 0).toLocaleString('en-IN')}</strong></span>
+                  </div>
+                )}
+
+                <div className="form-grid" style={{ marginBottom: '14px' }}>
+                  <div className="form-group">
+                    <label>Payout Amount (₹):</label>
+                    <input
+                      type="number"
+                      value={payoutAmount}
+                      disabled={isAlreadyWithdrawn}
+                      onChange={e => setPayoutAmount(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Payout Date:</label>
+                    <input
+                      type="date"
+                      value={payoutDate}
+                      disabled={isAlreadyWithdrawn}
+                      onChange={e => setPayoutDate(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Notes:</label>
+                    <input
+                      type="text"
+                      value={payoutNotes}
+                      disabled={isAlreadyWithdrawn}
+                      onChange={e => setPayoutNotes(e.target.value)}
+                      placeholder="Auction payout note"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting || isAlreadyWithdrawn}
+                  style={{
+                    background: isAlreadyWithdrawn ? '#94a3b8' : '#b91c1c',
+                    color: '#ffffff',
+                    padding: '11px 22px',
+                    fontWeight: '800',
+                    cursor: (isSubmitting || isAlreadyWithdrawn) ? 'not-allowed' : 'pointer'
+                  }}
+                >
+                  {isAlreadyWithdrawn ? '🔒 Auction Payout Already Recorded' : (isSubmitting ? 'Recording Payout...' : '🏆 Save Auction Payout (DR)')}
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="admin-card">
+            <h3 className="admin-title">📋 Recorded Varatha Auction Payouts — {monthName} ({targetVer.replace('_', ' ')})</h3>
+            {isLoading ? (
+              <div style={{ padding: '20px', textAlign: 'center' }}>Loading Varatha auction payouts...</div>
+            ) : monthDisbursals.length === 0 ? (
+              <div style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>No Varatha auction payouts recorded for {monthName}.</div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="ledger-table">
+                  <thead>
+                    <tr>
+                      <th>Customer Name</th>
+                      <th>Customer ID</th>
+                      <th>Partner</th>
+                      <th>Date</th>
+                      <th>Notes</th>
+                      <th style={{ textAlign: 'right' }}>Amount (DR)</th>
+                      <th style={{ textAlign: 'center' }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {monthDisbursals.map(d => {
+                      const c = customers.find(x => x.id === d.customerId);
+                      return (
+                        <tr key={d.id}>
+                          <td style={{ fontWeight: '800', color: '#0b1f3a' }}>{d.customerName}</td>
+                          <td style={{ fontFamily: 'monospace', fontWeight: '700' }}>{(c && c.shortCustomerId) || d.customerId}</td>
+                          <td style={{ fontWeight: '700', color: '#059669' }}>{d.disbursedBy}</td>
+                          <td>{d.date}</td>
+                          <td style={{ color: '#64748b', fontSize: '12px' }}>{d.notes || '-'}</td>
+                          <td style={{ textAlign: 'right', fontWeight: '900', color: '#b91c1c' }}>₹{Number(d.amount || 0).toLocaleString('en-IN')}</td>
+                          <td style={{ textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              className="danger"
+                              style={{ padding: '4px 10px', fontSize: '11px' }}
+                              onClick={() => handleDeletePayout(d)}
+                            >
+                              🗑️ Reverse
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
     // CACHE & STABLE OFFSCREEN PDF HELPERS
     // ==========================================
     function invalidateJVCaches() {
@@ -2953,433 +3439,269 @@
     }
 
     // ==========================================
-    // OVERALL MASTER MONTHLY BALANCE SHEET PDF (TALLY STYLE)
+    // REDESIGNED 2-PAGE A4 BALANCE SHEET PDF BUILDER
     // ==========================================
-    async function downloadMasterBalanceSheetPDF(version = 'Overall', monthIndex = 0, monthLabel, summaryData) {
+    function buildBalanceSheetPDFHtml(pdfData) {
+      const s = pdfData.summary || {};
+      const isMaster = !pdfData.isPartnerScoped;
+      const transactions = Array.isArray(pdfData.transactions) ? pdfData.transactions : [];
+      const partnerSummaries = Array.isArray(pdfData.partnerSummaries) ? pdfData.partnerSummaries : [];
+      const totals = pdfData.totals || {};
+
+      const fmtRupee = (n) => {
+        const val = Number(n || 0);
+        const absStr = Math.abs(val).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return val < 0 ? `-₹${absStr}` : `₹${absStr}`;
+      };
+
+      const closingColor = (s.closingBalance || 0) >= 0 ? '#047857' : '#b91c1c';
+      const openingColor = (s.openingBalance || 0) >= 0 ? '#0369a1' : '#b91c1c';
+      const txTotalCR = Number(totals.totalTxCR !== undefined ? totals.totalTxCR : s.totalCR || 0);
+      const txTotalDR = Number(totals.totalTxDR !== undefined ? totals.totalTxDR : s.totalDR || 0);
+
+      const summaryRows = [
+        { label: 'Partner Name', sub: 'Account scope for this statement', val: pdfData.partnerName, color: '#0b1f3a', bold: true },
+        { label: 'Month and Year', sub: 'Chit cycle reporting period', val: pdfData.monthYear, color: '#0b1f3a', bold: true },
+        { label: 'Opening Balance', sub: 'Previous month closing balance carried forward', val: fmtRupee(s.openingBalance), color: openingColor, bold: true },
+        { label: 'Total Collection (CR)', sub: 'Installment money collected from chit members', val: fmtRupee(s.totalCollectionCR), color: '#047857', bold: false },
+        { label: 'Total Withdrawals / Payments (DR)', sub: 'Auction payouts disbursed to winning members', val: fmtRupee(s.totalWithdrawDR), color: '#b91c1c', bold: false },
+        { label: 'Inside CR (Partner Transfers Received)', sub: 'Cash received from other JV partners', val: fmtRupee(s.insideCR), color: '#1d4ed8', bold: false },
+        { label: 'Inside DR (Partner Transfers Sent)', sub: 'Cash sent to other JV partners', val: fmtRupee(s.insideDR), color: '#c2410c', bold: false },
+        { label: 'Outside CR (External Receipts)', sub: 'Money received from outside JV partner network', val: fmtRupee(s.outsideCR), color: '#6d28d9', bold: false },
+        { label: 'Outside DR (External Payments)', sub: 'Money paid out to outside JV partner network', val: fmtRupee(s.outsideDR), color: '#be123c', bold: false },
+        { label: 'Total CR (All Credits This Month)', sub: isMaster ? 'Collections + Outside CR' : 'Collections + Inside CR + Outside CR', val: fmtRupee(s.totalCR), color: '#047857', bold: true, bg: '#ecfdf5' },
+        { label: 'Total DR (All Debits This Month)', sub: isMaster ? 'Withdrawals + Outside DR' : 'Withdrawals + Inside DR + Outside DR', val: fmtRupee(s.totalDR), color: '#b91c1c', bold: true, bg: '#fef2f2' },
+        { label: 'Closing Balance', sub: 'Opening Balance + Total CR − Total DR', val: fmtRupee(s.closingBalance), color: closingColor, bold: true, bg: '#eff6ff', large: true }
+      ];
+
+      return `
+        <style>
+          .jv-pdf-page { font-family: 'Inter', 'Noto Sans Tamil', Arial, sans-serif; color: #0f172a; background: #ffffff; }
+          .jv-pdf-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+          .jv-pdf-table th, .jv-pdf-table td { word-break: break-word; overflow-wrap: break-word; vertical-align: middle; }
+          .jv-pdf-table tr { page-break-inside: avoid; break-inside: avoid; }
+          .jv-pdf-table thead { display: table-header-group; }
+        </style>
+
+        <!-- ========================================== -->
+        <!-- PAGE 1: FINANCIAL SUMMARY                  -->
+        <!-- ========================================== -->
+        <div class="jv-pdf-page" style="page-break-after: always; break-after: page; padding-bottom: 10px;">
+          <!-- Header Banner -->
+          <div style="background: #0b1f3a; color: #ffffff; padding: 16px 20px; border-radius: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div style="font-size: 20px; font-weight: 900; letter-spacing: 0.3px;">JayanVijayan Chit Fund</div>
+              <div style="font-size: 12px; color: #cbd5e1; font-weight: 600; margin-top: 3px;">
+                ${isMaster ? 'Overall Master Balance Sheet Statement' : `Partner Balance Sheet Statement — ${pdfData.partnerName}`}
+              </div>
+              <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
+                Version: ${String(pdfData.version || 'Overall').replace('_', ' ')} • Chit Cycle: Oct 2026 – Sep 2027
+              </div>
+            </div>
+            <div style="text-align: right;">
+              <div style="font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700;">Page 1 • Summary</div>
+              <div style="font-size: 15px; font-weight: 900; color: #fef08a; margin-top: 2px;">${pdfData.monthYear}</div>
+              <div style="font-size: 10px; color: #cbd5e1; margin-top: 3px;">Generated: ${new Date().toLocaleDateString('en-IN')}</div>
+            </div>
+          </div>
+
+          <!-- 4 Summary KPI Boxes -->
+          <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px;">
+            <div style="background: #f0f9ff; border: 1.5px solid #bae6fd; border-radius: 6px; padding: 10px;">
+              <div style="font-size: 9px; font-weight: 800; color: #0369a1; text-transform: uppercase;">Opening Balance</div>
+              <div style="font-size: 14px; font-weight: 900; color: ${openingColor}; margin-top: 4px;">${fmtRupee(s.openingBalance)}</div>
+            </div>
+            <div style="background: #ecfdf5; border: 1.5px solid #a7f3d0; border-radius: 6px; padding: 10px;">
+              <div style="font-size: 9px; font-weight: 800; color: #047857; text-transform: uppercase;">Total CR (Inflow)</div>
+              <div style="font-size: 14px; font-weight: 900; color: #047857; margin-top: 4px;">${fmtRupee(s.totalCR)}</div>
+            </div>
+            <div style="background: #fef2f2; border: 1.5px solid #fecaca; border-radius: 6px; padding: 10px;">
+              <div style="font-size: 9px; font-weight: 800; color: #b91c1c; text-transform: uppercase;">Total DR (Outflow)</div>
+              <div style="font-size: 14px; font-weight: 900; color: #b91c1c; margin-top: 4px;">${fmtRupee(s.totalDR)}</div>
+            </div>
+            <div style="background: #f8fafc; border: 1.5px solid #0b1f3a; border-radius: 6px; padding: 10px;">
+              <div style="font-size: 9px; font-weight: 800; color: #0b1f3a; text-transform: uppercase;">Closing Balance</div>
+              <div style="font-size: 14px; font-weight: 900; color: ${closingColor}; margin-top: 4px;">${fmtRupee(s.closingBalance)}</div>
+            </div>
+          </div>
+
+          <!-- Financial Summary Particulars Table -->
+          <div style="margin-bottom: 14px;">
+            <div style="font-size: 12px; font-weight: 900; color: #0b1f3a; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.4px;">
+              Financial Summary (${pdfData.monthYear})
+            </div>
+            <table class="jv-pdf-table" style="font-size: 10.5px; border: 1.5px solid #0b1f3a;">
+              <thead>
+                <tr style="background: #1e3a8a; color: #ffffff;">
+                  <th style="width: 38%; padding: 7px 10px; text-align: left; border-right: 1px solid #3b82f6;">Particular</th>
+                  <th style="width: 39%; padding: 7px 10px; text-align: left; border-right: 1px solid #3b82f6;">Explanation</th>
+                  <th style="width: 23%; padding: 7px 10px; text-align: right;">Amount / Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${summaryRows.map((r, idx) => `
+                  <tr style="border-top: 1px solid #cbd5e1; background: ${r.bg || (idx % 2 === 0 ? '#ffffff' : '#f8fafc')};">
+                    <td style="padding: 6px 10px; font-weight: ${r.bold ? '800' : '700'}; color: #0f172a; border-right: 1px solid #e2e8f0;">${r.label}</td>
+                    <td style="padding: 6px 10px; font-size: 9.5px; color: #64748b; border-right: 1px solid #e2e8f0;">${r.sub}</td>
+                    <td style="padding: 6px 10px; text-align: right; font-weight: ${r.bold ? '900' : '700'}; font-size: ${r.large ? '12px' : '10.5px'}; color: ${r.color};">${r.val}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          ${isMaster ? `
+            <!-- Partner-Wise Breakdown Table (Admin Overall Page 1) -->
+            <div style="margin-bottom: 10px;">
+              <div style="font-size: 12px; font-weight: 900; color: #0b1f3a; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.4px;">
+                Partner-Wise Balance Breakdown (${pdfData.monthYear})
+              </div>
+              <table class="jv-pdf-table" style="font-size: 8.8px; border: 1.5px solid #0b1f3a;">
+                <thead>
+                  <tr style="background: #1e293b; color: #ffffff;">
+                    <th style="width: 11%; padding: 5px 4px; text-align: left; border-right: 1px solid #475569;">Partner</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Opening</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Coll. CR</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Payout DR</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Inside CR</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Inside DR</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Outside Net</th>
+                    <th style="width: 11%; padding: 5px 4px; text-align: right; border-right: 1px solid #475569;">Pending Due</th>
+                    <th style="width: 12%; padding: 5px 4px; text-align: right;">Closing Bal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${partnerSummaries.map((p, idx) => {
+                    const outNet = (p.outsideCR || 0) - (p.outsideDR || 0);
+                    return `
+                      <tr style="border-top: 1px solid #cbd5e1; background: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
+                        <td style="padding: 5px 4px; font-weight: 800; color: #0b1f3a; border-right: 1px solid #e2e8f0;">${p.referral}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: #475569; border-right: 1px solid #e2e8f0;">${fmtRupee(p.openingBalance)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: #047857; font-weight: 700; border-right: 1px solid #e2e8f0;">${fmtRupee(p.customerCollectionCR)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: #b91c1c; font-weight: 700; border-right: 1px solid #e2e8f0;">${fmtRupee(p.customerWithdrawDR)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: #1d4ed8; border-right: 1px solid #e2e8f0;">${fmtRupee(p.insideCR)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: #c2410c; border-right: 1px solid #e2e8f0;">${fmtRupee(p.insideDR)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: ${outNet >= 0 ? '#6d28d9' : '#be123c'}; border-right: 1px solid #e2e8f0;">${fmtRupee(outNet)}</td>
+                        <td style="padding: 5px 4px; text-align: right; color: ${(p.pendingCollection || 0) > 0 ? '#b91c1c' : '#047857'}; font-weight: 700; border-right: 1px solid #e2e8f0;">${fmtRupee(p.pendingCollection)}</td>
+                        <td style="padding: 5px 4px; text-align: right; font-weight: 900; color: ${(p.closingBalance || 0) >= 0 ? '#0b1f3a' : '#b91c1c'};">${fmtRupee(p.closingBalance)}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : `
+            <!-- Member Collection Status Box (Individual Partner Page 1) -->
+            <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px 14px; display: flex; justify-content: space-between; font-size: 10.5px; font-weight: 700;">
+              <span>Total Customers: <strong style="color: #0b1f3a;">${s.totalCustomers || 0}</strong></span>
+              <span>Paid This Month: <strong style="color: #047857;">${s.paidCount || 0}</strong></span>
+              <span>Pending Members: <strong style="color: #b91c1c;">${s.pendingCount || 0}</strong></span>
+              <span>Pending Due Amount: <strong style="color: #b91c1c;">${fmtRupee(s.pendingCollection)}</strong></span>
+            </div>
+          `}
+
+          <div style="margin-top: 12px; font-size: 9.5px; color: #64748b; text-align: center; border-top: 1px solid #e2e8f0; padding-top: 8px;">
+            Page 1 — Financial Summary • See Page 2 for complete transaction details (${transactions.length} entries)
+          </div>
+        </div>
+
+        <!-- ========================================== -->
+        <!-- PAGE 2: TRANSACTION DETAILS                -->
+        <!-- ========================================== -->
+        <div class="jv-pdf-page">
+          <div style="background: #1e3a8a; color: #ffffff; padding: 12px 18px; border-radius: 8px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div style="font-size: 16px; font-weight: 900;">Monthly Transaction Details</div>
+              <div style="font-size: 11px; color: #dbeafe; margin-top: 2px;">${pdfData.partnerName} • ${pdfData.monthYear}</div>
+            </div>
+            <div style="text-align: right; font-size: 10.5px;">
+              <div><strong>${transactions.length}</strong> Recorded Entries</div>
+              <div style="color: #fef08a;">Page 2 • Ledger</div>
+            </div>
+          </div>
+
+          <table class="jv-pdf-table" style="font-size: 9px; border: 1.5px solid #0b1f3a;">
+            <thead>
+              <tr style="background: #0b1f3a; color: #ffffff;">
+                <th style="width: 11%; padding: 6px 5px; text-align: left; border-right: 1px solid #334155;">Date</th>
+                <th style="width: 21%; padding: 6px 5px; text-align: left; border-right: 1px solid #334155;">Customer Name</th>
+                <th style="width: 11%; padding: 6px 5px; text-align: left; border-right: 1px solid #334155;">Customer ID</th>
+                <th style="width: 10%; padding: 6px 5px; text-align: left; border-right: 1px solid #334155;">Scheme</th>
+                <th style="width: 23%; padding: 6px 5px; text-align: left; border-right: 1px solid #334155;">Transaction Description</th>
+                <th style="width: 12%; padding: 6px 5px; text-align: right; border-right: 1px solid #334155;">CR Amount</th>
+                <th style="width: 12%; padding: 6px 5px; text-align: right;">DR Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${transactions.length === 0 ? `
+                <tr>
+                  <td colspan="7" style="padding: 18px; text-align: center; color: #64748b; font-size: 10.5px;">
+                    No transactions recorded for ${pdfData.monthYear}.
+                  </td>
+                </tr>
+              ` : transactions.map((tx, idx) => `
+                <tr style="border-top: 1px solid #e2e8f0; background: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
+                  <td style="padding: 5px 5px; color: #475569; border-right: 1px solid #e2e8f0;">${tx.date || '-'}</td>
+                  <td style="padding: 5px 5px; font-weight: 700; color: #0b1f3a; border-right: 1px solid #e2e8f0;">${tx.customerName || '-'}</td>
+                  <td style="padding: 5px 5px; font-family: monospace; font-size: 8.5px; color: #4f46e5; border-right: 1px solid #e2e8f0;">${tx.customerId || '-'}</td>
+                  <td style="padding: 5px 5px; font-weight: 700; color: #0284c7; border-right: 1px solid #e2e8f0;">${tx.scheme || '-'}</td>
+                  <td style="padding: 5px 5px; color: #334155; border-right: 1px solid #e2e8f0;">${tx.description || '-'}</td>
+                  <td style="padding: 5px 5px; text-align: right; font-weight: 800; color: #047857; border-right: 1px solid #e2e8f0;">
+                    ${tx.crAmount > 0 ? fmtRupee(tx.crAmount) : '-'}
+                  </td>
+                  <td style="padding: 5px 5px; text-align: right; font-weight: 800; color: #b91c1c;">
+                    ${tx.drAmount > 0 ? fmtRupee(tx.drAmount) : '-'}
+                  </td>
+                </tr>
+              `).join('')}
+              <tr style="border-top: 2px solid #0b1f3a; background: #f1f5f9; font-weight: 900; font-size: 9.5px;">
+                <td colspan="5" style="padding: 7px 6px; text-align: right; border-right: 1px solid #cbd5e1;">
+                  Month Transaction Totals (${transactions.length} entries):
+                </td>
+                <td style="padding: 7px 5px; text-align: right; color: #047857; border-right: 1px solid #cbd5e1;">${fmtRupee(txTotalCR)}</td>
+                <td style="padding: 7px 5px; text-align: right; color: #b91c1c;">${fmtRupee(txTotalDR)}</td>
+              </tr>
+              <tr style="border-top: 1px solid #cbd5e1; background: #ffffff; font-weight: 800; font-size: 9.5px;">
+                <td colspan="5" style="padding: 6px 6px; text-align: right; border-right: 1px solid #cbd5e1;">Opening Balance (Brought Forward):</td>
+                <td colspan="2" style="padding: 6px 5px; text-align: right; color: ${openingColor};">${fmtRupee(s.openingBalance)}</td>
+              </tr>
+              <tr style="border-top: 2px solid #0b1f3a; background: #eff6ff; font-weight: 900; font-size: 11px;">
+                <td colspan="5" style="padding: 8px 6px; text-align: right; color: #0b1f3a; border-right: 1px solid #bfdbfe;">FINAL CLOSING BALANCE:</td>
+                <td colspan="2" style="padding: 8px 5px; text-align: right; color: ${closingColor};">${fmtRupee(s.closingBalance)}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div style="margin-top: 14px; font-size: 9.5px; color: #64748b; text-align: center; border-top: 1px solid #e2e8f0; padding-top: 8px;">
+            Generated automatically on ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')} • JayanVijayan Chit Fund Management System
+          </div>
+        </div>
+      `;
+    }
+
+    // ==========================================
+    // OVERALL MASTER MONTHLY BALANCE SHEET PDF
+    // ==========================================
+    async function downloadMasterBalanceSheetPDF(version = 'Overall', monthIndex = 0, monthLabel) {
       if (!window.html2pdf) {
         return alert("PDF export library not loaded. Please check your connection.");
       }
 
-      // Always fetch fresh non-cached data from MongoDB before PDF generation
-      let summary = null;
-      let customers = [];
-      try {
-        const fetchVer = (version === 'Overall') ? 'JV_1.0' : version;
-        const ts = Date.now();
-        const [sumRes, cRes] = await Promise.all([
-          fetch(`/api/accounts/master-balance-sheet?version=${version}&monthIndex=${monthIndex}&fresh=true&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json()),
-          fetch(`/api/customers?version=${fetchVer}&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json())
-        ]);
-        if (sumRes.success && sumRes.summary) summary = sumRes.summary;
-        if (cRes.success && Array.isArray(cRes.customers)) customers = cRes.customers;
-      } catch (e) {
-        console.error("Error fetching fresh master balance sheet data for PDF", e);
+      const res = await fetch(`/api/reports/balance-sheet-pdf-data?version=${encodeURIComponent(version)}&monthIndex=${parseInt(monthIndex || 0)}&_ts=${Date.now()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.pdfData) {
+        throw new Error(data.message || "Unable to fetch balance sheet data from database.");
       }
 
-      if (!summary) {
-        summary = summaryData;
-      }
-      if (!summary) {
-        return alert("Unable to load balance sheet data from database for PDF generation.");
-      }
-
-      // Calculate paid and pending collection amount for each customer
-      const activeCfg = (window.CHIT_CONFIGS && (window.CHIT_CONFIGS[version] || window.CHIT_CONFIGS['JV_1.0'])) || {};
-      const targetMonth = parseInt(monthIndex);
-      const customerRows = [];
-      let totalCustomerPaid = 0;
-      let totalCustomerPending = 0;
-      let totalCustomerPayable = 0;
-      const partnerPendingMap = {};
-
-      customers.forEach(c => {
-        const scheme = (activeCfg.schemes && activeCfg.schemes[c.schemeType]) || { basePayable: parseInt(c.schemeType) || 1000 };
-        const payable = (scheme.monthlyPayable && scheme.monthlyPayable[targetMonth]) || scheme.basePayable || parseInt(c.schemeType) || 1000;
-
-        let paidForMonth = 0;
-        let paymentDate = null;
-
-        (c.payments || []).forEach((payItem, payIdx) => {
-          if (payItem && payItem.isPaid) {
-            const colMonthIdx = payItem.paidDate && window.getSchemeMonthFromDate
-              ? window.getSchemeMonthFromDate(payItem.paidDate, c.version || 'JV_1.0')
-              : payIdx;
-            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
-
-            if (targetColIdx === targetMonth) {
-              const itemPayable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable || payable;
-              const itemPaid = (payItem.amount !== undefined && payItem.amount > 0 && payItem.amount < itemPayable) ? payItem.amount : itemPayable;
-              paidForMonth += itemPaid;
-              if (payItem.paidDate) paymentDate = payItem.paidDate;
-            }
-          } else if (payItem && !payItem.isPaid && payItem.amount > 0 && payIdx === targetMonth) {
-            paidForMonth += payItem.amount;
-          }
-        });
-
-        const paidAmount = paidForMonth;
-        const pendingAmount = Math.max(0, payable - paidAmount);
-        const status = pendingAmount === 0 ? 'PAID' : (paidAmount > 0 ? 'PARTIAL' : 'PENDING');
-
-        totalCustomerPayable += payable;
-        totalCustomerPaid += paidAmount;
-        totalCustomerPending += pendingAmount;
-
-        if (!partnerPendingMap[c.referral]) {
-          partnerPendingMap[c.referral] = 0;
-        }
-        partnerPendingMap[c.referral] += pendingAmount;
-
-        customerRows.push({
-          sno: c.sno || '-',
-          name: c.name,
-          mobile: c.mobile || '-',
-          referral: c.referral || '-',
-          plan: c.schemeType || '-',
-          payable,
-          paidAmount,
-          pendingAmount,
-          status,
-          paidDate: paymentDate || (status === 'PAID' ? 'Paid' : '-')
-        });
-      });
-
-      customerRows.sort((a, b) => (parseInt(a.sno) || 9999) - (parseInt(b.sno) || 9999));
-
-      const openingBalance = (summary.partnerBalances || []).reduce((acc, p) => acc + (p.openingBalance || 0), 0);
-      const totalCr = (summary.collectionsCR || 0) + (summary.outsideCR || 0);
-      const totalDr = (summary.disbursalsDR || 0) + (summary.outsideDR || 0);
-      const finalBalance = openingBalance + totalCr - totalDr;
-      const displayVerName = version === 'Overall' ? 'Overall All-JV' : version.replace('_', ' ');
-
-      const rows = [
-        { desc: 'Chit Member Collections (Consolidated All Customers)', cr: summary.collectionsCR || 0, dr: 0 },
-        { desc: 'Outside Inward Credits (External Receipts)', cr: summary.outsideCR || 0, dr: 0 },
-        { desc: 'Auction Payouts Disbursed to Winners (Disbursals DR)', cr: 0, dr: summary.disbursalsDR || 0 },
-        { desc: 'Outside Outward Debits (External Outflows)', cr: 0, dr: summary.outsideDR || 0 }
-      ].filter(r => r.cr > 0 || r.dr > 0);
-
-      const masterHtmlContent = `
-        <!-- HEADER SECTION -->
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; border-bottom: 2px solid #0b1f3a; padding-bottom: 12px; gap: 16px;">
-          <div style="flex: 1;">
-            <h2 style="font-size: 22px; margin: 0; color: #0b1f3a; font-weight: 900;">JayanVijayan Chit Fund</h2>
-            <div style="font-size: 13px; color: #475569; font-weight: 700; margin-top: 4px;">
-              Overall Master Balance Sheet Statement (${displayVerName})
-            </div>
-            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">
-              Chit Cycle: <strong>October 2026 – September 2027</strong> | Period: <strong>${monthLabel}</strong>
-            </div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
-              Scope: <strong>Consolidated Master (All Referral Partners & Customers)</strong>
-            </div>
-          </div>
-          <div style="border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px 14px; background: #f8fafc; min-width: 260px; max-width: 290px;">
-            <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px;">
-              <thead>
-                <tr style="border-bottom: 1px solid #cbd5e1;">
-                  <th style="width: 44%; text-align: left; padding: 3px 4px; font-weight: 800; color: #0b1f3a;">Scope</th>
-                  <th style="width: 28%; text-align: right; padding: 3px 4px; font-weight: 800; color: #15803d;">Total Cr</th>
-                  <th style="width: 28%; text-align: right; padding: 3px 4px; font-weight: 800; color: #b91c1c;">Total Dr</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td style="font-weight: 800; padding: 4px 4px; text-align: left;">All Partners</td>
-                  <td style="text-align: right; padding: 4px 4px; font-weight: 700; color: #15803d;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="text-align: right; padding: 4px 4px; font-weight: 700; color: #b91c1c;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="border-top: 1px solid #cbd5e1; font-weight: 900;">
-                  <td style="padding: 4px 4px; text-align: left;">Total Turnover</td>
-                  <td style="text-align: right; padding: 4px 4px; color: #15803d;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="text-align: right; padding: 4px 4px; color: #b91c1c;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="border-top: 1px solid #e2e8f0; font-weight: 900;">
-                  <td style="padding: 4px 4px; text-align: left;">Net Cash Balance</td>
-                  <td colspan="2" style="text-align: right; padding: 4px 4px; color: ${finalBalance >= 0 ? '#15803d' : '#b91c1c'};">${finalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="border-top: 1px dashed #cbd5e1; font-weight: 900;">
-                  <td style="padding: 4px 4px; text-align: left; color: #b91c1c;">Pending Collection</td>
-                  <td colspan="2" style="text-align: right; padding: 4px 4px; color: #b91c1c; font-size: 12px;">
-                    Rs. ${totalCustomerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                </tr>
-                <tr>
-                  <td colspan="3" style="text-align: right; padding: 5px 4px 2px 4px; font-size: 10px; font-weight: 800; color: ${summary.isMasterTallied ? '#15803d' : '#b91c1c'};">
-                    ${summary.isZeroNet ? '✨ 0 TALLIED (ZERO NET BALANCED)' : (summary.isMasterTallied ? `✨ 0 TALLIED (BALANCED: NET RS. ${summary.masterNetDifference.toLocaleString('en-IN')})` : '⚠️ UNTALLIED')}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- 1. TALLY-STYLE MASTER BALANCE SHEET TABLE -->
-        <div style="margin-bottom: 22px;">
-          <div style="font-size: 13px; font-weight: 900; color: #0b1f3a; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-            ⚖️ Consolidated Monthly Balance Sheet (Tally Format)
-          </div>
-          <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; border: 1.5px solid #0b1f3a;">
-            <thead>
-              <tr style="background: #0b1f3a; color: #ffffff;">
-                <th style="padding: 7px 8px; text-align: left; width: 12%; border-right: 1px solid #334155; vertical-align: middle;">Period</th>
-                <th style="padding: 7px 8px; text-align: left; width: 52%; border-right: 1px solid #334155; vertical-align: middle;">Particulars / Details</th>
-                <th style="padding: 7px 8px; text-align: right; width: 18%; border-right: 1px solid #334155; vertical-align: middle;">Cr (Rs.)</th>
-                <th style="padding: 7px 8px; text-align: right; width: 18%; vertical-align: middle;">Dr (Rs.)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr style="border-top: 1px solid #cbd5e1;">
-                <td style="padding: 7px 8px; font-weight: 800; border-right: 1px solid #cbd5e1; background: #f1f5f9; text-align: left; vertical-align: middle;">${monthLabel.split(' ')[0].slice(0, 3)}</td>
-                <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; font-weight: 800; text-align: left; vertical-align: middle;">Opening Balance (Brought Forward)</td>
-                <td style="padding: 7px 8px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #cbd5e1; vertical-align: middle;">${openingBalance > 0 ? openingBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : (openingBalance === 0 ? '0.00' : '')}</td>
-                <td style="padding: 7px 8px; text-align: right; font-weight: 700; color: #b91c1c; vertical-align: middle;">${openingBalance < 0 ? Math.abs(openingBalance).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}</td>
-              </tr>
-              ${rows.map(row => `
-                <tr style="border-top: 1px solid #cbd5e1;">
-                  <td style="padding: 7px 8px; font-weight: 800; border-right: 1px solid #cbd5e1; background: #f1f5f9; text-align: left; vertical-align: middle;"></td>
-                  <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">${row.desc}</td>
-                  <td style="padding: 7px 8px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #cbd5e1; vertical-align: middle;">
-                    ${row.cr > 0 ? row.cr.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}
-                  </td>
-                  <td style="padding: 7px 8px; text-align: right; font-weight: 700; color: #b91c1c; vertical-align: middle;">
-                    ${row.dr > 0 ? row.dr.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}
-                  </td>
-                </tr>
-              `).join('')}
-              <tr style="border-top: 2px solid #0b1f3a; background: #f8fafc; font-weight: 900;">
-                <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">Total</td>
-                <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">Cumulative Monthly Turnover</td>
-                <td style="padding: 7px 8px; text-align: right; color: #15803d; border-right: 1px solid #cbd5e1; vertical-align: middle;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 7px 8px; text-align: right; color: #b91c1c; vertical-align: middle;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-              </tr>
-              <tr style="background: #f1f5f9; font-weight: 900; font-size: 12px;">
-                <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">Balance</td>
-                <td style="padding: 7px 8px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">Net Carry-Forward Closing Balance</td>
-                <td colspan="2" style="padding: 7px 8px; text-align: right; color: ${finalBalance >= 0 ? '#15803d' : '#b91c1c'}; vertical-align: middle;">${finalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <!-- 2. PARTNER FINANCIAL STANDINGS & CASH CLEARINGS -->
-        <div style="margin-bottom: 22px; page-break-inside: avoid;">
-          <div style="font-size: 13px; font-weight: 900; color: #0b1f3a; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-            👥 Partner Financial Standings & Cash Clearings (${monthLabel})
-          </div>
-          <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 9.5px; border: 1.5px solid #0b1f3a;">
-            <thead>
-              <tr style="background: #1e293b; color: #ffffff;">
-                <th style="padding: 6px 4px; text-align: left; width: 13%; border-right: 1px solid #475569; vertical-align: middle;">Referral Partner</th>
-                <th style="padding: 6px 4px; text-align: right; width: 8%; border-right: 1px solid #475569; vertical-align: middle;">Opening Bal</th>
-                <th style="padding: 6px 4px; text-align: right; width: 9.5%; border-right: 1px solid #475569; vertical-align: middle;">Collections (CR)</th>
-                <th style="padding: 6px 4px; text-align: right; width: 9.5%; border-right: 1px solid #475569; background: #991b1b; vertical-align: middle;">Pending Coll.</th>
-                <th style="padding: 6px 4px; text-align: right; width: 8%; border-right: 1px solid #475569; vertical-align: middle;">Inward Trf</th>
-                <th style="padding: 6px 4px; text-align: right; width: 8%; border-right: 1px solid #475569; vertical-align: middle;">Outside CR</th>
-                <th style="padding: 6px 4px; text-align: right; width: 9%; border-right: 1px solid #475569; vertical-align: middle;">Payouts (DR)</th>
-                <th style="padding: 6px 4px; text-align: right; width: 8%; border-right: 1px solid #475569; vertical-align: middle;">Outward Trf</th>
-                <th style="padding: 6px 4px; text-align: right; width: 8%; border-right: 1px solid #475569; vertical-align: middle;">Outside DR</th>
-                <th style="padding: 6px 4px; text-align: right; width: 10%; border-right: 1px solid #475569; vertical-align: middle;">Closing Bal</th>
-                <th style="padding: 6px 4px; text-align: center; width: 9%; vertical-align: middle;">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${(summary.partnerBalances || []).map(p => `
-                <tr style="border-top: 1px solid #cbd5e1;">
-                  <td style="padding: 6px 4px; font-weight: 800; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">👤 ${p.referral}</td>
-                  <td style="padding: 6px 4px; text-align: right; color: #64748b; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.openingBalance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="padding: 6px 4px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="padding: 6px 4px; text-align: right; font-weight: 800; color: ${(partnerPendingMap[p.referral] || 0) > 0 ? '#b91c1c' : '#15803d'}; border-right: 1px solid #cbd5e1; vertical-align: middle;">
-                    ${(partnerPendingMap[p.referral] || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style="padding: 6px 4px; text-align: right; color: #0284c7; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.transfersIn || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="padding: 6px 4px; text-align: right; color: #7c3aed; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.outsideCR || 0) > 0 ? (p.outsideCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}</td>
-                  <td style="padding: 6px 4px; text-align: right; font-weight: 700; color: #b91c1c; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.disbursalsDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="padding: 6px 4px; text-align: right; color: #d97706; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.transfersOut || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="padding: 6px 4px; text-align: right; color: #d97706; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(p.outsideDR || 0) > 0 ? (p.outsideDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}</td>
-                  <td style="padding: 6px 4px; text-align: right; font-weight: 900; color: ${p.closingBalance === 0 ? '#15803d' : (p.closingBalance > 0 ? '#0284c7' : '#b91c1c')}; border-right: 1px solid #cbd5e1; vertical-align: middle;">
-                    ${(p.closingBalance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style="padding: 6px 4px; text-align: center; font-size: 9px; font-weight: 800; vertical-align: middle;">
-                    ${p.closingBalance === 0 ? '✓ Balanced' : (p.closingBalance > 0 ? '💰 Surplus' : '📉 Deficit')}
-                  </td>
-                </tr>
-              `).join('')}
-              <tr style="border-top: 2px solid #0b1f3a; background: #f8fafc; font-weight: 900;">
-                <td style="padding: 6px 4px; border-right: 1px solid #cbd5e1; text-align: left; vertical-align: middle;">MASTER TOTAL</td>
-                <td style="padding: 6px 4px; text-align: right; border-right: 1px solid #cbd5e1; vertical-align: middle;">${openingBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 6px 4px; text-align: right; color: #15803d; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(summary.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 6px 4px; text-align: right; color: ${totalCustomerPending > 0 ? '#b91c1c' : '#15803d'}; border-right: 1px solid #cbd5e1; vertical-align: middle;">
-                  ${totalCustomerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                </td>
-                <td style="padding: 6px 4px; text-align: right; border-right: 1px solid #cbd5e1; vertical-align: middle;">-</td>
-                <td style="padding: 6px 4px; text-align: right; color: #7c3aed; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(summary.outsideCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 6px 4px; text-align: right; color: #b91c1c; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(summary.disbursalsDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 6px 4px; text-align: right; border-right: 1px solid #cbd5e1; vertical-align: middle;">-</td>
-                <td style="padding: 6px 4px; text-align: right; color: #d97706; border-right: 1px solid #cbd5e1; vertical-align: middle;">${(summary.outsideDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                <td style="padding: 6px 4px; text-align: right; font-size: 10px; color: ${finalBalance >= 0 ? '#15803d' : '#b91c1c'}; border-right: 1px solid #cbd5e1; vertical-align: middle;">
-                  ${finalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                </td>
-                <td style="padding: 6px 4px; text-align: center; font-size: 9px; vertical-align: middle;">
-                  ${summary.isMasterTallied ? '✨ TALLIED' : '⚠️ UNTALLIED'}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <!-- 3. AUCTION DISBURSALS & OUTSIDE PARTY TRANSACTIONS (IF ANY) -->
-        ${(summary.disbursals && summary.disbursals.length > 0) ? `
-          <div style="margin-bottom: 22px; page-break-inside: avoid;">
-            <div style="font-size: 13px; font-weight: 900; color: #b91c1c; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-              🔴 Auction Payouts Disbursed to Winners (${monthLabel})
-            </div>
-            <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; border: 1.5px solid #b91c1c;">
-              <thead>
-                <tr style="background: #b91c1c; color: #ffffff;">
-                  <th style="padding: 6px 6px; text-align: left; width: 14%; vertical-align: middle;">Disbursal ID</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 26%; vertical-align: middle;">Customer Name (Winner)</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 18%; vertical-align: middle;">Disbursed By Partner</th>
-                  <th style="padding: 6px 6px; text-align: center; width: 12%; vertical-align: middle;">Date</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 14%; vertical-align: middle;">Notes</th>
-                  <th style="padding: 6px 6px; text-align: right; width: 16%; vertical-align: middle;">Amount (DR Rs.)</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${summary.disbursals.map(d => `
-                  <tr style="border-top: 1px solid #fca5a5;">
-                    <td style="padding: 6px 6px; font-family: monospace; font-weight: 700; text-align: left; vertical-align: middle;">${d.id}</td>
-                    <td style="padding: 6px 6px; font-weight: 800; color: #0b1f3a; text-align: left; vertical-align: middle;">${d.customerName}</td>
-                    <td style="padding: 6px 6px; font-weight: 700; text-align: left; vertical-align: middle;">👤 ${d.disbursedBy}</td>
-                    <td style="padding: 6px 6px; text-align: center; vertical-align: middle;">${d.date}</td>
-                    <td style="padding: 6px 6px; color: #64748b; text-align: left; vertical-align: middle;">${d.notes || '-'}</td>
-                    <td style="padding: 6px 6px; text-align: right; font-weight: 800; color: #b91c1c; vertical-align: middle;">${(d.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  </tr>
-                `).join('')}
-                <tr style="border-top: 1.5px solid #b91c1c; background: #fef2f2; font-weight: 900;">
-                  <td colspan="5" style="padding: 6px 6px; text-align: left; vertical-align: middle;">Total Disbursals DR</td>
-                  <td style="padding: 6px 6px; text-align: right; color: #b91c1c; vertical-align: middle;">${(summary.disbursalsDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        ` : ''}
-
-        ${(summary.outsideTransactions && summary.outsideTransactions.length > 0) ? `
-          <div style="margin-bottom: 22px; page-break-inside: avoid;">
-            <div style="font-size: 13px; font-weight: 900; color: #7c3aed; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-              ⚡ Outside Party Transactions Ledger (${monthLabel})
-            </div>
-            <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; border: 1.5px solid #7c3aed;">
-              <thead>
-                <tr style="background: #7c3aed; color: #ffffff;">
-                  <th style="padding: 6px 6px; text-align: center; width: 12%; vertical-align: middle;">Date</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 18%; vertical-align: middle;">Partner Involved</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 20%; vertical-align: middle;">Direction</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 20%; vertical-align: middle;">Outside Person / Party</th>
-                  <th style="padding: 6px 6px; text-align: left; width: 14%; vertical-align: middle;">Notes</th>
-                  <th style="padding: 6px 6px; text-align: right; width: 16%; vertical-align: middle;">Amount (Rs.)</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${summary.outsideTransactions.map(t => {
-        const isInward = t.fromReferral === 'Others';
-        const partner = isInward ? t.toReferral : t.fromReferral;
-        return `
-                    <tr style="border-top: 1px solid #ddd6fe;">
-                      <td style="padding: 6px 6px; text-align: center; vertical-align: middle;">${t.date}</td>
-                      <td style="padding: 6px 6px; font-weight: 700; text-align: left; vertical-align: middle;">👤 ${partner}</td>
-                      <td style="padding: 6px 6px; font-weight: 700; color: ${isInward ? '#15803d' : '#b91c1c'}; text-align: left; vertical-align: middle;">
-                        ${isInward ? '📥 Credit (Inward Received)' : '📤 Debit (Outward Sent)'}
-                      </td>
-                      <td style="padding: 6px 6px; font-weight: 700; text-align: left; vertical-align: middle;">⚡ ${t.outsidePersonName || 'Outside Party'}</td>
-                      <td style="padding: 6px 6px; color: #64748b; text-align: left; vertical-align: middle;">${t.notes || '-'}</td>
-                      <td style="padding: 6px 6px; text-align: right; font-weight: 800; color: ${isInward ? '#15803d' : '#b91c1c'}; vertical-align: middle;">
-                        ${isInward ? '+' : '-'} ${(t.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                  `;
-      }).join('')}
-              </tbody>
-            </table>
-          </div>
-        ` : ''}
-
-        <!-- 4. PARTNER COLLECTIONS & DISBURSEMENTS SUMMARY TABLE -->
-        <div style="margin-bottom: 20px; page-break-inside: avoid;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; gap: 8px;">
-            <div style="font-size: 13px; font-weight: 900; color: #059669; text-transform: uppercase; letter-spacing: 0.5px;">
-              🟢 Partner Collections & Disbursements Summary (${monthLabel})
-            </div>
-            <div style="font-size: 11px; color: #475569; font-weight: 700; display: flex; gap: 14px;">
-              <span>Total Collections (CR): <strong style="color: #15803d;">Rs. ${(summary.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong></span>
-              <span>Pending Collections: <strong style="color: #b91c1c;">Rs. ${totalCustomerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong></span>
-            </div>
-          </div>
-          <table style="width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; border: 1.5px solid #059669;">
-            <thead>
-              <tr style="background: #059669; color: #ffffff;">
-                <th style="padding: 7px 8px; text-align: left; width: 34%; border-right: 1px solid #10b981; vertical-align: middle;">Partner Name</th>
-                <th style="padding: 7px 8px; text-align: right; width: 22%; border-right: 1px solid #10b981; vertical-align: middle;">Total Collections (CR)</th>
-                <th style="padding: 7px 8px; text-align: right; width: 22%; border-right: 1px solid #10b981; vertical-align: middle;">Total Disbursements (DR)</th>
-                <th style="padding: 7px 8px; text-align: right; width: 22%; vertical-align: middle;">Pending Collection Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${(summary.partnerBalances || []).map((p, idx) => {
-        const pPending = partnerPendingMap[p.referral] || 0;
-        return `
-                  <tr style="border-top: 1px solid #e2e8f0; background: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
-                    <td style="padding: 6px 8px; font-weight: 800; color: #0b1f3a; border-right: 1px solid #e2e8f0; text-align: left; vertical-align: middle;">👤 ${p.referral}</td>
-                    <td style="padding: 6px 8px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #e2e8f0; vertical-align: middle;">
-                      ${(p.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td style="padding: 6px 8px; text-align: right; font-weight: 700; color: #b91c1c; border-right: 1px solid #e2e8f0; vertical-align: middle;">
-                      ${(p.disbursalsDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td style="padding: 6px 8px; text-align: right; font-weight: 800; color: ${pPending > 0 ? '#b91c1c' : '#15803d'}; vertical-align: middle;">
-                      ${pPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-                `;
-      }).join('')}
-              <tr style="border-top: 2px solid #059669; background: #ecfdf5; font-weight: 900;">
-                <td style="padding: 7px 8px; border-right: 1px solid #a7f3d0; text-align: left; vertical-align: middle;">
-                  MASTER TOTAL
-                </td>
-                <td style="padding: 7px 8px; text-align: right; color: #15803d; font-size: 11px; border-right: 1px solid #a7f3d0; vertical-align: middle;">
-                  ${(summary.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                </td>
-                <td style="padding: 7px 8px; text-align: right; color: #b91c1c; font-size: 11px; border-right: 1px solid #a7f3d0; vertical-align: middle;">
-                  ${(summary.disbursalsDR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                </td>
-                <td style="padding: 7px 8px; text-align: right; color: ${totalCustomerPending > 0 ? '#b91c1c' : '#15803d'}; font-size: 11px; vertical-align: middle;">
-                  ${totalCustomerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <!-- FOOTER SECTION -->
-        <div style="margin-top: 24px; font-size: 11px; color: #64748b; text-align: center; border-top: 1px solid #e2e8f0; padding-top: 10px;">
-          Generated automatically on ${new Date().toLocaleDateString('en-IN')} ${new Date().toLocaleTimeString('en-IN')} | JayanVijayan Chit Fund Management System • Official Overall Master Accounts Statement
-        </div>
-      `;
-
+      const htmlContent = buildBalanceSheetPDFHtml(data.pdfData);
       const opt = {
-        margin: [6, 6, 6, 6],
-        filename: `JV_Master_Balance_Sheet_${version}_${monthLabel.replace(/ /g, '_')}.pdf`,
+        margin: [8, 8, 8, 8],
+        filename: `JV_Master_Balance_Sheet_${version}_${(data.pdfData.monthYear || monthLabel || 'Statement').replace(/ /g, '_')}.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
       };
 
-      try {
-        await renderOffscreenHTMLToPDF(masterHtmlContent, opt, 740);
-      } catch (e) {
-        console.error("PDF generation error:", e);
-        alert("Error generating Master Balance Sheet PDF. Please try again.");
-      }
+      await renderOffscreenHTMLToPDF(htmlContent, opt, 740);
     }
 
     // ==========================================
@@ -3390,273 +3712,22 @@
         return alert("PDF export library not loaded. Please check your connection.");
       }
 
-      // Always fetch fresh non-cached data from MongoDB before PDF generation
-      const fetchVer = (version === 'Overall') ? 'JV_1.0' : version;
-      let myBalance = null;
-      let partnerCustomers = [];
-      try {
-        const ts = Date.now();
-        const [sumRes, custRes] = await Promise.all([
-          fetch(`/api/accounts/summary?version=${fetchVer}&monthIndex=${monthIndex}&fresh=true&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json()),
-          fetch(`/api/customers?version=${fetchVer}&referral=${partnerName}&_ts=${ts}`, { cache: 'no-store' }).then(r => r.json())
-        ]);
-        if (sumRes.success && sumRes.summary && Array.isArray(sumRes.summary.partnerBalances)) {
-          myBalance = sumRes.summary.partnerBalances.find(p => p.referral === partnerName) || null;
-        }
-        if (custRes.success && Array.isArray(custRes.customers)) {
-          partnerCustomers = custRes.customers;
-        }
-      } catch (e) {
-        console.error("Error fetching fresh partner data for PDF", e);
+      const fetchVer = (version === 'Overall') ? 'JV_1.0' : (version || 'JV_1.0');
+      const res = await fetch(`/api/reports/balance-sheet-pdf-data?version=${encodeURIComponent(fetchVer)}&monthIndex=${parseInt(monthIndex || 0)}&partner=${encodeURIComponent(partnerName)}&_ts=${Date.now()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.pdfData) {
+        throw new Error(data.message || "Unable to fetch partner balance sheet data from database.");
       }
 
-      if (!myBalance) {
-        myBalance = fallbackBalance;
-      }
-      if (!myBalance) {
-        return alert("Unable to load partner balance sheet data from database for PDF generation.");
-      }
-
-      const finalBalance = myBalance.closingBalance || 0;
-      const totalCr = (myBalance.collectionsCR || 0) + (myBalance.outsideCR || 0) + ((myBalance.transfersIn || 0) - (myBalance.outsideCR || 0));
-      const totalDr = (myBalance.disbursalsDR || 0) + (myBalance.outsideDR || 0) + ((myBalance.transfersOut || 0) - (myBalance.outsideDR || 0));
-
-      const rows = [
-        { desc: 'Chit Member Collections', cr: myBalance.collectionsCR || 0, dr: 0 },
-        { desc: 'Outside Inward Credits', cr: myBalance.outsideCR || 0, dr: 0 },
-        { desc: 'Transfers Received from Partners', cr: (myBalance.transfersIn || 0) - (myBalance.outsideCR || 0), dr: 0 },
-        { desc: 'Auction Payouts Disbursed to Winners', cr: 0, dr: myBalance.disbursalsDR || 0 },
-        { desc: 'Outside Outward Debits', cr: 0, dr: myBalance.outsideDR || 0 },
-        { desc: 'Transfers Sent to Partners', cr: 0, dr: (myBalance.transfersOut || 0) - (myBalance.outsideDR || 0) }
-      ].filter(r => r.cr > 0 || r.dr > 0);
-
-      const activeCfg = (window.CHIT_CONFIGS && (window.CHIT_CONFIGS[version] || window.CHIT_CONFIGS['JV_1.0'])) || {};
-      const targetMonth = parseInt(monthIndex || 0);
-
-      const customerRows = [];
-      let totalPartnerPaid = 0;
-      let totalPartnerPending = 0;
-      let totalPartnerPayable = 0;
-
-      partnerCustomers.forEach(c => {
-        const scheme = (activeCfg.schemes && activeCfg.schemes[c.schemeType]) || { basePayable: parseInt(c.schemeType) || 1000 };
-        const payable = (scheme.monthlyPayable && scheme.monthlyPayable[targetMonth]) || scheme.basePayable || parseInt(c.schemeType) || 1000;
-
-        let paidForMonth = 0;
-        let paymentDate = null;
-
-        (c.payments || []).forEach((payItem, payIdx) => {
-          if (payItem && payItem.isPaid) {
-            const colMonthIdx = payItem.paidDate && window.getSchemeMonthFromDate
-              ? window.getSchemeMonthFromDate(payItem.paidDate, c.version || 'JV_1.0')
-              : payIdx;
-            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
-
-            if (targetColIdx === targetMonth) {
-              const itemPayable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable || payable;
-              const itemPaid = (payItem.amount !== undefined && payItem.amount > 0 && payItem.amount < itemPayable) ? payItem.amount : itemPayable;
-              paidForMonth += itemPaid;
-              if (payItem.paidDate) paymentDate = payItem.paidDate;
-            }
-          } else if (payItem && !payItem.isPaid && payItem.amount > 0 && payIdx === targetMonth) {
-            paidForMonth += payItem.amount;
-          }
-        });
-
-        const paidAmount = paidForMonth;
-        const pendingAmount = Math.max(0, payable - paidAmount);
-        const status = pendingAmount === 0 ? 'PAID' : (paidAmount > 0 ? 'PARTIAL' : 'PENDING');
-
-        totalPartnerPayable += payable;
-        totalPartnerPaid += paidAmount;
-        totalPartnerPending += pendingAmount;
-
-        customerRows.push({
-          sno: c.sno || '-',
-          name: c.name,
-          mobile: c.mobile || '-',
-          plan: c.schemeType || '-',
-          payable,
-          paidAmount,
-          pendingAmount,
-          status,
-          paidDate: paymentDate || (status === 'PAID' ? 'Paid' : '-')
-        });
-      });
-
-      customerRows.sort((a, b) => (parseInt(a.sno) || 9999) - (parseInt(b.sno) || 9999));
-
-      const partnerHtmlContent = `
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; border-bottom: 2px solid #0b1f3a; padding-bottom: 12px;">
-          <div>
-            <h2 style="font-size: 22px; margin: 0; color: #0b1f3a; font-weight: 900;">JayanVijayan Chit Fund</h2>
-            <div style="font-size: 13px; color: #475569; font-weight: 700; margin-top: 4px;">Partner Balance Sheet Statement (${version.replace('_', ' ')})</div>
-            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">
-              Referral Partner: <strong>${partnerName}</strong> | Period: <strong>${monthLabel}</strong>
-            </div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
-              Chit Cycle: <strong>October 2026 – September 2027</strong>
-            </div>
-          </div>
-          <div style="border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px 14px; background: #f8fafc; text-align: right; min-width: 250px;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 12px;">
-              <thead>
-                <tr style="border-bottom: 1px solid #cbd5e1;">
-                  <th style="text-align: left; padding-bottom: 4px;">Name</th>
-                  <th style="text-align: right; padding-bottom: 4px;">Total Cr</th>
-                  <th style="text-align: right; padding-bottom: 4px;">Total Dr</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td style="font-weight: 800; padding-top: 4px;">${partnerName}</td>
-                  <td style="text-align: right; font-weight: 700; color: #15803d;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="text-align: right; font-weight: 700; color: #b91c1c;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="border-top: 1px solid #cbd5e1; font-weight: 900;">
-                  <td style="padding-top: 4px;">Total Turnover</td>
-                  <td style="text-align: right; padding-top: 4px; color: #15803d;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                  <td style="text-align: right; padding-top: 4px; color: #b91c1c;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="font-weight: 900;">
-                  <td style="padding-top: 2px;">Net Cash Balance</td>
-                  <td colspan="2" style="text-align: right; padding-top: 2px; color: ${finalBalance >= 0 ? '#15803d' : '#b91c1c'};">${finalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                </tr>
-                <tr style="border-top: 1px dashed #cbd5e1; font-weight: 900;">
-                  <td style="padding-top: 4px; color: #b91c1c;">Pending Collection</td>
-                  <td colspan="2" style="text-align: right; padding-top: 4px; color: #b91c1c; font-size: 13px;">
-                    Rs. ${totalPartnerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <table style="width: 100%; border-collapse: collapse; font-size: 12px; border: 1.5px solid #0b1f3a; margin-bottom: 22px;">
-          <thead>
-            <tr style="background: #0b1f3a; color: #ffffff;">
-              <th style="padding: 8px 10px; text-align: left; width: 80px; border-right: 1px solid #334155;">Period</th>
-              <th style="padding: 8px 10px; text-align: left; border-right: 1px solid #334155;">Particulars / Details</th>
-              <th style="padding: 8px 10px; text-align: right; width: 110px; border-right: 1px solid #334155;">Cr (Rs.)</th>
-              <th style="padding: 8px 10px; text-align: right; width: 110px;">Dr (Rs.)</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr style="border-top: 1px solid #cbd5e1;">
-              <td style="padding: 8px 10px; font-weight: 800; border-right: 1px solid #cbd5e1; background: #f1f5f9;">${monthLabel.split(' ')[0].slice(0, 3)}</td>
-              <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1; font-weight: 800;">Opening Balance (Brought Forward)</td>
-              <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #cbd5e1;">${(myBalance.openingBalance || 0) > 0 ? (myBalance.openingBalance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}</td>
-              <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #b91c1c;">${(myBalance.openingBalance || 0) < 0 ? Math.abs(myBalance.openingBalance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}</td>
-            </tr>
-            ${rows.map(row => `
-              <tr style="border-top: 1px solid #cbd5e1;">
-                <td style="padding: 8px 10px; font-weight: 800; border-right: 1px solid #cbd5e1; background: #f1f5f9;"></td>
-                <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1;">${row.desc}</td>
-                <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #15803d; border-right: 1px solid #cbd5e1;">
-                  ${row.cr > 0 ? row.cr.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}
-                </td>
-                <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #b91c1c;">
-                  ${row.dr > 0 ? row.dr.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : ''}
-                </td>
-              </tr>
-            `).join('')}
-            <tr style="border-top: 2px solid #0b1f3a; background: #f8fafc; font-weight: 900;">
-              <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1;">Total</td>
-              <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1;">Cumulative Monthly Turnover</td>
-              <td style="padding: 8px 10px; text-align: right; color: #15803d; border-right: 1px solid #cbd5e1;">${totalCr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-              <td style="padding: 8px 10px; text-align: right; color: #b91c1c;">${totalDr.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-            </tr>
-            <tr style="background: #f1f5f9; font-weight: 900; font-size: 13px;">
-              <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1;">Balance</td>
-              <td style="padding: 8px 10px; border-right: 1px solid #cbd5e1;">Net Carry-Forward Closing Balance</td>
-              <td colspan="2" style="padding: 8px 10px; text-align: right; color: ${finalBalance >= 0 ? '#15803d' : '#b91c1c'};">${finalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-            </tr>
-          </tbody>
-        </table>
-
-        <!-- CUSTOMER COLLECTION STATUS & PENDING DUES TABLE -->
-        ${customerRows.length > 0 ? `
-          <div style="margin-bottom: 20px; page-break-inside: avoid;">
-            <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; gap: 8px;">
-              <div style="font-size: 13px; font-weight: 900; color: #059669; text-transform: uppercase; letter-spacing: 0.5px;">
-                📋 Customer Collections & Outstanding Dues (${partnerName} • ${monthLabel})
-              </div>
-              <div style="font-size: 11px; color: #475569; font-weight: 700; display: flex; gap: 14px;">
-                <span>Collected (CR): <strong style="color: #15803d;">Rs. ${(myBalance.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong></span>
-                <span>Pending Collection: <strong style="color: #b91c1c;">Rs. ${totalPartnerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong></span>
-              </div>
-            </div>
-            <table style="width: 100%; border-collapse: collapse; font-size: 11px; border: 1.5px solid #059669;">
-              <thead>
-                <tr style="background: #059669; color: #ffffff;">
-                  <th style="padding: 6px 8px; text-align: center; width: 40px; border-right: 1px solid #10b981;">S.No</th>
-                  <th style="padding: 6px 8px; text-align: left; border-right: 1px solid #10b981;">Customer / Member Name</th>
-                  <th style="padding: 6px 8px; text-align: left; width: 90px; border-right: 1px solid #10b981;">Plan Type</th>
-                  <th style="padding: 6px 8px; text-align: right; width: 95px; border-right: 1px solid #10b981;">Month Due</th>
-                  <th style="padding: 6px 8px; text-align: right; width: 100px; border-right: 1px solid #10b981;">Paid (CR Rs.)</th>
-                  <th style="padding: 6px 8px; text-align: right; width: 110px; border-right: 1px solid #10b981; background: #991b1b;">Pending (Rs.)</th>
-                  <th style="padding: 6px 8px; text-align: center; width: 90px;">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${customerRows.map((col, cIdx) => `
-                  <tr style="border-top: 1px solid #e2e8f0; background: ${cIdx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
-                    <td style="padding: 5px 8px; text-align: center; font-weight: 700; color: #64748b; border-right: 1px solid #e2e8f0;">${col.sno}</td>
-                    <td style="padding: 5px 8px; font-weight: 800; color: #0b1f3a; border-right: 1px solid #e2e8f0;">${col.name}</td>
-                    <td style="padding: 5px 8px; font-weight: 700; color: #0284c7; border-right: 1px solid #e2e8f0;">Rs. ${col.plan}</td>
-                    <td style="padding: 5px 8px; text-align: right; color: #475569; border-right: 1px solid #e2e8f0;">${col.payable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                    <td style="padding: 5px 8px; text-align: right; font-weight: 800; color: #15803d; border-right: 1px solid #e2e8f0;">${col.paidAmount > 0 ? col.paidAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}</td>
-                    <td style="padding: 5px 8px; text-align: right; font-weight: 800; color: ${col.pendingAmount > 0 ? '#b91c1c' : '#15803d'}; border-right: 1px solid #e2e8f0;">
-                      ${col.pendingAmount > 0 ? col.pendingAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}
-                    </td>
-                    <td style="padding: 5px 8px; text-align: center; font-size: 10px; font-weight: 800;">
-                      <span style="color: ${col.status === 'PAID' ? '#15803d' : (col.status === 'PARTIAL' ? '#d97706' : '#b91c1c')};">
-                        ${col.status === 'PAID' ? '✓ Paid' : (col.status === 'PARTIAL' ? '⚡ Partial' : '⚠️ Pending')}
-                      </span>
-                    </td>
-                  </tr>
-                `).join('')}
-                <tr style="border-top: 2px solid #059669; background: #ecfdf5; font-weight: 900;">
-                  <td colspan="3" style="padding: 6px 8px; border-right: 1px solid #a7f3d0;">
-                    Total (${customerRows.length} Members)
-                  </td>
-                  <td style="padding: 6px 8px; text-align: right; color: #0f172a; border-right: 1px solid #a7f3d0;">
-                    ${totalPartnerPayable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style="padding: 6px 8px; text-align: right; color: #15803d; font-size: 12px; border-right: 1px solid #a7f3d0;">
-                    ${(myBalance.collectionsCR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style="padding: 6px 8px; text-align: right; color: #b91c1c; font-size: 12px; border-right: 1px solid #a7f3d0;">
-                    ${totalPartnerPending.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style="padding: 6px 8px; text-align: center; font-size: 10px; color: ${totalPartnerPending === 0 ? '#15803d' : '#b91c1c'};">
-                    ${totalPartnerPending === 0 ? '✓ Cleared' : `${customerRows.filter(x => x.pendingAmount > 0).length} Due`}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        ` : ''}
-
-        <div style="margin-top: 20px; font-size: 11px; color: #64748b; text-align: center;">
-          Generated automatically on ${new Date().toLocaleDateString('en-IN')} | JayanVijayan Chit Fund Management System
-        </div>
-      `;
-
+      const htmlContent = buildBalanceSheetPDFHtml(data.pdfData);
       const opt = {
         margin: [8, 8, 8, 8],
-        filename: `${partnerName}_Balance_Sheet_${monthLabel.replace(/ /g, '_')}.pdf`,
+        filename: `${partnerName}_Balance_Sheet_${(data.pdfData.monthYear || monthLabel || 'Statement').replace(/ /g, '_')}.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
       };
 
-      try {
-        await renderOffscreenHTMLToPDF(partnerHtmlContent, opt, 740);
-      } catch (e) {
-        console.error("Partner PDF generation error:", e);
-        alert("Error generating Partner Balance Sheet PDF. Please try again.");
-      }
+      await renderOffscreenHTMLToPDF(htmlContent, opt, 740);
     }
 
     // ==========================================
@@ -5638,6 +5709,7 @@
     // ==========================================
     function AdminPaymentUpdatesView({ user, config, version, customers, coreReferrals, refreshData, onPaymentSuccess }) {
       const isPartnerAdmin = user.role === 'admin' && user.username !== 'admin';
+      const isVaratha = isPartnerAdmin && String(user.referral || user.username || '').toUpperCase() === 'VARATHA';
       const [filterReferral, setFilterReferral] = useState(isPartnerAdmin ? user.referral : (coreReferrals[0] || 'PLSSV'));
       const filteredCustomers = customers.filter(c => (isPartnerAdmin ? c.referral === user.referral : (filterReferral === 'All' || c.referral === filterReferral)));
 
@@ -5756,7 +5828,7 @@
         }
 
         // 2. Partner Available Balance validation with mandatory confirmation popup if negative
-        if (isWithdraw && !isAlreadyWithdrawn) {
+        if (!isVaratha && isWithdraw && !isAlreadyWithdrawn) {
           if (remainingBalance < 0) {
             const confirmMsg =
               `⚠️ WARNING: NEGATIVE PARTNER BALANCE AFTER WITHDRAWAL\n\n` +
@@ -5797,7 +5869,7 @@
             }
           }
 
-          if (!isAlreadyWithdrawn && isWithdraw && currentCustomer) {
+          if (!isVaratha && !isAlreadyWithdrawn && isWithdraw && currentCustomer) {
             const effectiveDisbursedBy = isPartnerAdmin ? user.referral : disbursedBy;
             const disbRes = await fetch('/api/accounts/disbursals', {
               method: 'POST',
@@ -5990,124 +6062,126 @@
                 })()}
               </div>
 
-              <div style={{ padding: '16px', background: isAlreadyWithdrawn ? '#f1f5f9' : '#fef2f2', borderRadius: '10px', border: `1.5px solid ${isAlreadyWithdrawn ? '#cbd5e1' : '#fecaca'}` }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <input
-                    type="checkbox"
-                    id="withCheck"
-                    checked={isWithdraw}
-                    disabled={isAlreadyWithdrawn}
-                    onChange={e => !isAlreadyWithdrawn && setIsWithdraw(e.target.checked)}
-                    style={{ width: '22px', height: '22px', cursor: isAlreadyWithdrawn ? 'not-allowed' : 'pointer' }}
-                  />
-                  <label htmlFor="withCheck" style={{ fontSize: '15px', fontWeight: '800', color: isAlreadyWithdrawn ? '#64748b' : (isWithdraw ? '#b91c1c' : '#334155'), cursor: isAlreadyWithdrawn ? 'not-allowed' : 'pointer' }}>
-                    {isAlreadyWithdrawn ? '🔒 Auction Payout Already Recorded (Locked)' : '🏷️ Record Auction Payout (Withdrawn)'}
-                  </label>
-                </div>
-
-                {isWithdraw && (
-                  <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px', opacity: isAlreadyWithdrawn ? 0.8 : 1 }}>
-                    <div>
-                      <label style={{ fontSize: '13px', fontWeight: '700' }}>Payout Date:</label>
-                      <input
-                        type="date"
-                        value={withdrawDate}
-                        disabled={isAlreadyWithdrawn}
-                        onChange={e => setWithdrawDate(e.target.value)}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label style={{ fontSize: '13px', fontWeight: '700' }}>Disbursed By Person:</label>
-                      {isAlreadyWithdrawn || isPartnerAdmin ? (
-                        <input type="text" value={isPartnerAdmin ? user.referral : disbursedBy} disabled style={{ background: '#f8fafc', fontWeight: '700' }} />
-                      ) : (
-                        <select value={disbursedBy} onChange={e => setDisbursedBy(e.target.value)}>
-                          {coreReferrals.map(r => <option key={r} value={r}>{r}</option>)}
-                        </select>
-                      )}
-                    </div>
-                    <div>
-                      <label style={{ fontSize: '13px', fontWeight: '700' }}>Disbursed Amount (Rs.):</label>
-                      <input
-                        type="number"
-                        value={withdrawAmount}
-                        disabled={isAlreadyWithdrawn}
-                        onChange={e => setWithdrawAmount(e.target.value)}
-                        required
-                      />
-                    </div>
-
-                    {/* Partner Available Balance Breakdown Card */}
-                    <div style={{
-                      marginTop: '8px',
-                      padding: '12px',
-                      borderRadius: '8px',
-                      background: '#ffffff',
-                      border: `1.5px solid ${isNegativeBalance ? '#ef4444' : '#cbd5e1'}`
-                    }}>
-                      <div style={{ fontSize: '11px', fontWeight: '800', color: '#475569', textTransform: 'uppercase', marginBottom: '8px' }}>
-                        👤 Partner Available Balance ({activePartnerForBalance})
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px', fontSize: '12px' }}>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Prev Month Closing:</span>
-                          <div style={{ fontWeight: '800', color: prevMonthClosingBal >= 0 ? '#0284c7' : '#dc2626', fontSize: '13px' }}>
-                            {prevMonthClosingBal < 0 ? `-Rs. ${Math.abs(prevMonthClosingBal).toLocaleString('en-IN')}` : `Rs. ${prevMonthClosingBal.toLocaleString('en-IN')}`}
-                          </div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Current Month Net:</span>
-                          <div style={{ fontWeight: '800', color: currentMonthNetCol >= 0 ? '#15803d' : '#dc2626', fontSize: '13px' }}>
-                            {currentMonthNetCol < 0 ? `-Rs. ${Math.abs(currentMonthNetCol).toLocaleString('en-IN')}` : `Rs. ${currentMonthNetCol.toLocaleString('en-IN')}`}
-                          </div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Available Balance:</span>
-                          <div style={{ fontWeight: '900', color: availableAmount >= 0 ? '#0f172a' : '#dc2626', fontSize: '14px' }}>
-                            {availableAmount < 0 ? `-Rs. ${Math.abs(availableAmount).toLocaleString('en-IN')}` : `Rs. ${availableAmount.toLocaleString('en-IN')}`}
-                          </div>
-                        </div>
-                        <div>
-                          <span style={{ color: '#64748b', fontWeight: '600' }}>Balance After Withdraw:</span>
-                          <div style={{ fontWeight: '900', color: isNegativeBalance ? '#dc2626' : '#15803d', fontSize: '14px' }}>
-                            {remainingBalance < 0 ? `-Rs. ${Math.abs(remainingBalance).toLocaleString('en-IN')}` : `Rs. ${remainingBalance.toLocaleString('en-IN')}`}
-                          </div>
-                        </div>
-                      </div>
-                      <div style={{ marginTop: '6px', fontSize: '11px', color: '#64748b' }}>
-                        Includes Cust CR (Rs. {(partnerBalInfo.breakdown?.customerCollectionCR || 0).toLocaleString('en-IN')}), Inside CR/DR (+Rs. {(partnerBalInfo.breakdown?.insideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.insideDR || 0).toLocaleString('en-IN')}), Outside CR/DR (+Rs. {(partnerBalInfo.breakdown?.outsideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.outsideDR || 0).toLocaleString('en-IN')}), Existing Payouts (-Rs. {(partnerBalInfo.breakdown?.existingDisbursalsDR || 0).toLocaleString('en-IN')}).
-                      </div>
-
-                      {isNegativeBalance && (
-                        <div style={{
-                          marginTop: '10px',
-                          padding: '8px 10px',
-                          borderRadius: '6px',
-                          background: '#fef2f2',
-                          border: '1px solid #f87171',
-                          color: '#b91c1c',
-                          fontSize: '12px',
-                          fontWeight: '700',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px'
-                        }}>
-                          <span>⚠️</span>
-                          <span>
-                            <strong>Negative Balance Warning:</strong> This withdrawal makes {activePartnerForBalance}'s balance negative (-Rs. {negativeDeficit.toLocaleString('en-IN')}). A confirmation popup will be shown upon clicking Save.
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                    {isAlreadyWithdrawn && (
-                      <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', marginTop: '4px' }}>
-                        ℹ️ This customer's auction payout has already been recorded and cannot be edited.
-                      </div>
-                    )}
+              {!isVaratha && (
+                <div style={{ padding: '16px', background: isAlreadyWithdrawn ? '#f1f5f9' : '#fef2f2', borderRadius: '10px', border: `1.5px solid ${isAlreadyWithdrawn ? '#cbd5e1' : '#fecaca'}` }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <input
+                      type="checkbox"
+                      id="withCheck"
+                      checked={isWithdraw}
+                      disabled={isAlreadyWithdrawn}
+                      onChange={e => !isAlreadyWithdrawn && setIsWithdraw(e.target.checked)}
+                      style={{ width: '22px', height: '22px', cursor: isAlreadyWithdrawn ? 'not-allowed' : 'pointer' }}
+                    />
+                    <label htmlFor="withCheck" style={{ fontSize: '15px', fontWeight: '800', color: isAlreadyWithdrawn ? '#64748b' : (isWithdraw ? '#b91c1c' : '#334155'), cursor: isAlreadyWithdrawn ? 'not-allowed' : 'pointer' }}>
+                      {isAlreadyWithdrawn ? '🔒 Auction Payout Already Recorded (Locked)' : '🏷️ Record Auction Payout (Withdrawn)'}
+                    </label>
                   </div>
-                )}
-              </div>
+
+                  {isWithdraw && (
+                    <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px', opacity: isAlreadyWithdrawn ? 0.8 : 1 }}>
+                      <div>
+                        <label style={{ fontSize: '13px', fontWeight: '700' }}>Payout Date:</label>
+                        <input
+                          type="date"
+                          value={withdrawDate}
+                          disabled={isAlreadyWithdrawn}
+                          onChange={e => setWithdrawDate(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '13px', fontWeight: '700' }}>Disbursed By Person:</label>
+                        {isAlreadyWithdrawn || isPartnerAdmin ? (
+                          <input type="text" value={isPartnerAdmin ? user.referral : disbursedBy} disabled style={{ background: '#f8fafc', fontWeight: '700' }} />
+                        ) : (
+                          <select value={disbursedBy} onChange={e => setDisbursedBy(e.target.value)}>
+                            {coreReferrals.map(r => <option key={r} value={r}>{r}</option>)}
+                          </select>
+                        )}
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '13px', fontWeight: '700' }}>Disbursed Amount (Rs.):</label>
+                        <input
+                          type="number"
+                          value={withdrawAmount}
+                          disabled={isAlreadyWithdrawn}
+                          onChange={e => setWithdrawAmount(e.target.value)}
+                          required
+                        />
+                      </div>
+
+                      {/* Partner Available Balance Breakdown Card */}
+                      <div style={{
+                        marginTop: '8px',
+                        padding: '12px',
+                        borderRadius: '8px',
+                        background: '#ffffff',
+                        border: `1.5px solid ${isNegativeBalance ? '#ef4444' : '#cbd5e1'}`
+                      }}>
+                        <div style={{ fontSize: '11px', fontWeight: '800', color: '#475569', textTransform: 'uppercase', marginBottom: '8px' }}>
+                          👤 Partner Available Balance ({activePartnerForBalance})
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px', fontSize: '12px' }}>
+                          <div>
+                            <span style={{ color: '#64748b', fontWeight: '600' }}>Prev Month Closing:</span>
+                            <div style={{ fontWeight: '800', color: prevMonthClosingBal >= 0 ? '#0284c7' : '#dc2626', fontSize: '13px' }}>
+                              {prevMonthClosingBal < 0 ? `-Rs. ${Math.abs(prevMonthClosingBal).toLocaleString('en-IN')}` : `Rs. ${prevMonthClosingBal.toLocaleString('en-IN')}`}
+                            </div>
+                          </div>
+                          <div>
+                            <span style={{ color: '#64748b', fontWeight: '600' }}>Current Month Net:</span>
+                            <div style={{ fontWeight: '800', color: currentMonthNetCol >= 0 ? '#15803d' : '#dc2626', fontSize: '13px' }}>
+                              {currentMonthNetCol < 0 ? `-Rs. ${Math.abs(currentMonthNetCol).toLocaleString('en-IN')}` : `Rs. ${currentMonthNetCol.toLocaleString('en-IN')}`}
+                            </div>
+                          </div>
+                          <div>
+                            <span style={{ color: '#64748b', fontWeight: '600' }}>Available Balance:</span>
+                            <div style={{ fontWeight: '900', color: availableAmount >= 0 ? '#0f172a' : '#dc2626', fontSize: '14px' }}>
+                              {availableAmount < 0 ? `-Rs. ${Math.abs(availableAmount).toLocaleString('en-IN')}` : `Rs. ${availableAmount.toLocaleString('en-IN')}`}
+                            </div>
+                          </div>
+                          <div>
+                            <span style={{ color: '#64748b', fontWeight: '600' }}>Balance After Withdraw:</span>
+                            <div style={{ fontWeight: '900', color: isNegativeBalance ? '#dc2626' : '#15803d', fontSize: '14px' }}>
+                              {remainingBalance < 0 ? `-Rs. ${Math.abs(remainingBalance).toLocaleString('en-IN')}` : `Rs. ${remainingBalance.toLocaleString('en-IN')}`}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ marginTop: '6px', fontSize: '11px', color: '#64748b' }}>
+                          Includes Cust CR (Rs. {(partnerBalInfo.breakdown?.customerCollectionCR || 0).toLocaleString('en-IN')}), Inside CR/DR (+Rs. {(partnerBalInfo.breakdown?.insideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.insideDR || 0).toLocaleString('en-IN')}), Outside CR/DR (+Rs. {(partnerBalInfo.breakdown?.outsideCR || 0).toLocaleString('en-IN')} / -Rs. {(partnerBalInfo.breakdown?.outsideDR || 0).toLocaleString('en-IN')}), Existing Payouts (-Rs. {(partnerBalInfo.breakdown?.existingDisbursalsDR || 0).toLocaleString('en-IN')}).
+                        </div>
+
+                        {isNegativeBalance && (
+                          <div style={{
+                            marginTop: '10px',
+                            padding: '8px 10px',
+                            borderRadius: '6px',
+                            background: '#fef2f2',
+                            border: '1px solid #f87171',
+                            color: '#b91c1c',
+                            fontSize: '12px',
+                            fontWeight: '700',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px'
+                          }}>
+                            <span>⚠️</span>
+                            <span>
+                              <strong>Negative Balance Warning:</strong> This withdrawal makes {activePartnerForBalance}'s balance negative (-Rs. {negativeDeficit.toLocaleString('en-IN')}). A confirmation popup will be shown upon clicking Save.
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      {isAlreadyWithdrawn && (
+                        <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', marginTop: '4px' }}>
+                          ℹ️ This customer's auction payout has already been recorded and cannot be edited.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {msg && <div style={{ color: '#15803d', background: '#dcfce7', padding: '10px', borderRadius: '8px', fontWeight: 'bold' }}>✅ {msg}</div>}
 

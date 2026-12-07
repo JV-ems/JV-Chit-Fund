@@ -74,11 +74,15 @@ async function handleRequest(req, res) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-JV-User, X-JV-Role'
     });
     res.end();
     return;
   }
+
+  const headerJvUser = String(req.headers['x-jv-user'] || '').trim();
+  const isVarathaHeader = headerJvUser.toUpperCase() === 'VARATHA';
+  const isMasterAdminHeader = headerJvUser.toLowerCase() === 'admin';
 
   // API Routes
   if (pathname.startsWith('/api/')) {
@@ -139,10 +143,16 @@ async function handleRequest(req, res) {
       }
 
 
-      // 3. Get Customers
+      // 3. Get Customers (enforce Varatha partner isolation when acting as Varatha)
       if (pathname === '/api/customers' && method === 'GET') {
         const version = parsedUrl.query.version || 'JV_3.0';
-        const referral = parsedUrl.query.referral || null;
+        let referral = parsedUrl.query.referral || null;
+        if (isVarathaHeader) {
+          if (referral && referral !== 'Varatha') {
+            return sendJSON(res, 403, { success: false, message: 'Forbidden: Varatha can only access Varatha customers.' });
+          }
+          referral = 'Varatha';
+        }
         const customers = await DB.getCustomers(version, referral);
         return sendJSON(res, 200, { success: true, customers });
       }
@@ -237,10 +247,21 @@ async function handleRequest(req, res) {
       // 7. Update Auction Withdrawal
       if (pathname === '/api/withdrawals/update' && method === 'POST') {
         const body = await parseBody(req);
-        const { version, monthIndex, customerId, isWithdrawn, withdrawDate, disbursedBy, amount, partnerReferral, confirmNegativeBalance } = body;
+        const { version, monthIndex, customerId, isWithdrawn, withdrawDate, disbursedBy, amount, partnerReferral, isMasterAdmin, confirmNegativeBalance } = body;
 
         if (!version || !customerId) {
           return sendJSON(res, 400, { success: false, message: 'Missing required fields' });
+        }
+
+        const actingActor = String(partnerReferral || headerJvUser || '').trim();
+        const isMasterAction = !isVarathaHeader && (isMasterAdmin === true || actingActor.toLowerCase() === 'admin' || isMasterAdminHeader);
+
+        // Enforce Varatha Auction Payout restriction on backend
+        if (isVarathaHeader || actingActor.toUpperCase() === 'VARATHA') {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Varatha partner is not authorized to record Auction Payout / Withdrawals. Only JV Admin can record payouts.'
+          });
         }
 
         const customer = await DB.getCustomerById(version, customerId);
@@ -248,9 +269,17 @@ async function handleRequest(req, res) {
           return sendJSON(res, 404, { success: false, message: 'Customer not found' });
         }
 
+        // If customer belongs to Varatha or disbursedBy is Varatha, only JV Admin may modify withdrawal
+        if ((customer.referral === 'Varatha' || String(disbursedBy || '').toUpperCase() === 'VARATHA') && !isMasterAction) {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Only JV Admin can manage Auction Payouts for Varatha customers.'
+          });
+        }
+
         // Partner authorization check: logged-in partner may ONLY withdraw for their own customer
         const actingPartner = partnerReferral || (disbursedBy && disbursedBy !== 'admin' ? disbursedBy : null);
-        if (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
+        if (!isMasterAction && actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
           if (customer.referral !== actingPartner) {
             return sendJSON(res, 403, {
               success: false,
@@ -321,6 +350,21 @@ async function handleRequest(req, res) {
         });
       }
 
+      // 8B. Complete Fresh 2-Page Balance Sheet PDF Data Endpoint (Admin & Individual Partner)
+      if (pathname === '/api/reports/balance-sheet-pdf-data' && method === 'GET') {
+        const version = parsedUrl.query.version || 'Overall';
+        const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
+        let partner = parsedUrl.query.partner || null;
+        if (isVarathaHeader) {
+          if (partner && partner !== 'Varatha') {
+            return sendJSON(res, 403, { success: false, message: 'Forbidden: Varatha can only export Varatha Balance Sheet PDF.' });
+          }
+          partner = 'Varatha';
+        }
+        const pdfData = await DB.getBalanceSheetPDFData(version, monthIndex, partner);
+        return sendJSON(res, 200, { success: true, pdfData });
+      }
+
       // 9. Accounts & Balance Sheet API (with Carry Forward)
       if (pathname === '/api/accounts/summary' && method === 'GET') {
         const version = parsedUrl.query.version || 'JV_3.0';
@@ -356,13 +400,19 @@ async function handleRequest(req, res) {
       }
 
       if (pathname === '/api/accounts/partner-breakdown' && method === 'GET') {
-        const partner = parsedUrl.query.partner || 'PLSSV';
+        let partner = parsedUrl.query.partner || 'PLSSV';
+        if (isVarathaHeader && partner !== 'Varatha') {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Varatha can only view Varatha partner breakdown.' });
+        }
         const version = parsedUrl.query.version || 'JV_1.0';
         const breakdown = await DB.getPartnerMonthlyBreakdown(partner, version);
         return sendJSON(res, 200, { success: true, breakdown });
       }
 
       if (pathname === '/api/accounts/master-balance-sheet' && method === 'GET') {
+        if (isVarathaHeader) {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Master balance sheet is restricted to JV Admin.' });
+        }
         const version = parsedUrl.query.version || 'Overall';
         const monthIndex = parseInt(parsedUrl.query.monthIndex || '0');
         const forceFresh = parsedUrl.query.fresh === 'true';
@@ -380,9 +430,96 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { success: true, message: 'Transfer deleted' });
       }
 
+      // Dedicated JV Admin Auction Payout Control Endpoint (Master Admin ONLY)
+      if (pathname === '/api/admin/auction-payout' && method === 'POST') {
+        const body = await parseBody(req);
+        const { version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes, partnerReferral, isMasterAdmin, confirmNegativeBalance } = body;
+
+        const actingActor = String(partnerReferral || headerJvUser || '').trim();
+        const isMasterAction = !isVarathaHeader && (isMasterAdmin === true || actingActor.toLowerCase() === 'admin' || isMasterAdminHeader);
+
+        if (isVarathaHeader || actingActor.toUpperCase() === 'VARATHA' || !isMasterAction) {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Auction Payout Control is strictly restricted to JV Admin only.'
+          });
+        }
+
+        if (!version || monthIndex === undefined || !customerId || !amount) {
+          return sendJSON(res, 400, { success: false, message: 'Missing required auction payout fields' });
+        }
+
+        const customer = await DB.getCustomerById(version, customerId);
+        if (!customer) {
+          return sendJSON(res, 404, { success: false, message: 'Customer not found' });
+        }
+
+        if (String(customer.referral || '').trim() !== 'Varatha' || (disbursedBy && disbursedBy !== 'admin' && String(disbursedBy).trim() !== 'Varatha')) {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Admin Auction Payout Control is restricted to Varatha partner customers only.'
+          });
+        }
+
+        const alreadyWithdrawn = await DB.hasCustomerWithdrawn(version, customerId);
+        if (alreadyWithdrawn) {
+          return sendJSON(res, 400, {
+            success: false,
+            duplicateWithdrawal: true,
+            message: `Duplicate payout prevented: ${customer.name} (${customer.shortCustomerId || customer.id}) already has a recorded Auction Payout.`
+          });
+        }
+
+        const targetPartner = 'Varatha';
+        const balInfo = await DB.getPartnerAvailableBalance(version, parseInt(monthIndex), targetPartner);
+        const withdrawAmt = parseFloat(amount) || 0;
+        const balanceAfter = balInfo.availableBalance - withdrawAmt;
+
+        if (balanceAfter < 0 && !confirmNegativeBalance) {
+          return sendJSON(res, 400, {
+            success: false,
+            requiresConfirmation: true,
+            partner: targetPartner,
+            previousMonthClosingBalance: balInfo.previousMonthClosingBalance,
+            currentMonthNetCollection: balInfo.currentMonthNetCollection,
+            availableBalance: balInfo.availableBalance,
+            availableAmount: balInfo.availableBalance,
+            breakdown: balInfo.breakdown,
+            requestedAmount: withdrawAmt,
+            balanceAfter,
+            negativeBalance: Math.abs(balanceAfter),
+            message: `Payout amount of Rs. ${withdrawAmt} exceeds ${targetPartner}'s available balance of Rs. ${balInfo.availableBalance}. Confirmation required.`
+          });
+        }
+
+        const disbursal = await DB.recordDisbursal({
+          version,
+          monthIndex,
+          customerId,
+          customerName: customerName || customer.name,
+          disbursedBy: targetPartner,
+          amount: withdrawAmt,
+          date,
+          notes: notes || `Auction payout for Month ${parseInt(monthIndex) + 1}`
+        });
+
+        return sendJSON(res, 201, { success: true, message: 'Auction payout recorded successfully', disbursal });
+      }
+
       if (pathname === '/api/accounts/disbursals' && method === 'POST') {
         const body = await parseBody(req);
-        const { version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes, partnerReferral, confirmNegativeBalance } = body;
+        const { version, monthIndex, customerId, customerName, disbursedBy, amount, date, notes, partnerReferral, isMasterAdmin, confirmNegativeBalance } = body;
+
+        const actingActor = String(partnerReferral || headerJvUser || '').trim();
+        const isMasterAction = !isVarathaHeader && (isMasterAdmin === true || actingActor.toLowerCase() === 'admin' || isMasterAdminHeader);
+
+        // Enforce Varatha restriction on backend
+        if (isVarathaHeader || actingActor.toUpperCase() === 'VARATHA') {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Varatha partner is not authorized to record Auction Payouts. Only JV Admin can record payouts.'
+          });
+        }
 
         if (!version || monthIndex === undefined || !customerId || !disbursedBy || !amount) {
           return sendJSON(res, 400, { success: false, message: 'Missing required disbursal fields' });
@@ -393,9 +530,16 @@ async function handleRequest(req, res) {
           return sendJSON(res, 404, { success: false, message: 'Customer not found' });
         }
 
+        if ((customer.referral === 'Varatha' || String(disbursedBy || '').toUpperCase() === 'VARATHA') && !isMasterAction) {
+          return sendJSON(res, 403, {
+            success: false,
+            message: 'Forbidden: Only JV Admin can record Auction Payouts for Varatha customers.'
+          });
+        }
+
         // Partner authorization check: logged-in partner can ONLY disburse for their own customer
         const actingPartner = partnerReferral || (disbursedBy && disbursedBy !== 'admin' ? disbursedBy : null);
-        if (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
+        if (!isMasterAction && actingPartner && actingPartner !== 'All' && actingPartner !== 'admin') {
           if (customer.referral !== actingPartner) {
             return sendJSON(res, 403, {
               success: false,
@@ -415,9 +559,9 @@ async function handleRequest(req, res) {
         }
 
         // Partner Available balance validation (Previous Month Closing + Current Month Net Collection)
-        const partnerToCheck = (actingPartner && actingPartner !== 'All' && actingPartner !== 'admin')
+        const partnerToCheck = (!isMasterAction && actingPartner && actingPartner !== 'All' && actingPartner !== 'admin')
           ? actingPartner
-          : disbursedBy;
+          : (disbursedBy === 'admin' ? customer.referral : disbursedBy);
         const balInfo = await DB.getPartnerAvailableBalance(version, parseInt(monthIndex), partnerToCheck);
         const withdrawAmt = parseFloat(amount) || 0;
         const balanceAfter = balInfo.availableBalance - withdrawAmt;
@@ -444,7 +588,7 @@ async function handleRequest(req, res) {
           monthIndex,
           customerId,
           customerName: customerName || customer.name,
-          disbursedBy,
+          disbursedBy: disbursedBy === 'admin' ? customer.referral : disbursedBy,
           amount: withdrawAmt,
           date,
           notes
@@ -454,6 +598,9 @@ async function handleRequest(req, res) {
       }
 
       if (pathname === '/api/accounts/disbursals' && method === 'DELETE') {
+        if (isVarathaHeader) {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Varatha cannot delete auction payouts.' });
+        }
         const body = await parseBody(req);
         const { disbursalId } = body;
         if (!disbursalId) {
@@ -463,8 +610,11 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { success: true, message: 'Disbursal deleted' });
       }
 
-      // 10. Master Admin Supervisory Analytics Endpoints
+      // 10. Master Admin Supervisory Analytics Endpoints (blocked for Varatha)
       if (pathname === '/api/master/partner-analytics' && method === 'GET') {
+        if (isVarathaHeader) {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Master analytics restricted to JV Admin.' });
+        }
         const referral = parsedUrl.query.referral || 'PLSSV';
         const targetVersion = parsedUrl.query.version || null;
         const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
@@ -473,6 +623,9 @@ async function handleRequest(req, res) {
       }
 
       if (pathname === '/api/master/consolidated-summary' && method === 'GET') {
+        if (isVarathaHeader) {
+          return sendJSON(res, 403, { success: false, message: 'Forbidden: Master summary restricted to JV Admin.' });
+        }
         const targetVersion = parsedUrl.query.version || null;
         const monthIndex = parsedUrl.query.monthIndex !== undefined ? parseInt(parsedUrl.query.monthIndex) : null;
         const summary = await DB.getMasterConsolidatedSummary(targetVersion, monthIndex);

@@ -2274,6 +2274,327 @@ const DB = {
       accountCount: pCusts1.length + pCusts2.length + pCusts3.length,
       crTransactions
     };
+  },
+
+  // ==========================================
+  // COMPLETE FRESH DATA FOR REDESIGNED 2-PAGE BALANCE SHEET PDFs
+  // (Admin Overall & Individual Partner)
+  // ==========================================
+  async getBalanceSheetPDFData(version = 'Overall', monthIndex = 0, partnerName = null) {
+    const mIdx = Math.max(0, Math.min(11, parseInt(monthIndex || 0)));
+    const isPartnerScoped = Boolean(partnerName && partnerName !== 'All' && partnerName !== 'Overall');
+    const targetVersions = (!version || version === 'Overall') ? ['JV_1.0', 'JV_2.0', 'JV_3.0'] : [version];
+
+    // Month & Year label based on October 2026 - September 2027 cycle (or version config)
+    const cfg1 = CHIT_CONFIGS['JV_1.0'] || {};
+    const mObj = (cfg1.months && cfg1.months[mIdx]) || { name: `Month ${mIdx + 1}` };
+    const cleanMonthName = String(mObj.name || `Month ${mIdx + 1}`).split('(')[0].trim();
+    const calMonth = ((10 - 1 + mIdx) % 12) + 1; // M0=10 (Oct), M2=12 (Dec), M3=1 (Jan)
+    const calYear = calMonth >= 10 ? 2026 : 2027;
+    const monthYear = `${cleanMonthName} ${calYear}`;
+
+    // Fetch fresh authoritative records directly from MongoDB
+    const [acc, ...custLists] = await Promise.all([
+      this.getAccountsData(),
+      ...targetVersions.map(v => this.getCustomers(v, 'All'))
+    ]);
+
+    const customersByVer = {};
+    targetVersions.forEach((v, idx) => {
+      customersByVer[v] = custLists[idx] || [];
+    });
+
+    // Compute fresh month-by-month ledger up to mIdx for accuracy
+    const partnerAgg = {};
+    CORE_REFERRALS.forEach(r => {
+      partnerAgg[r] = {
+        referral: r,
+        openingBalance: 0,
+        customerCollectionCR: 0,
+        customerWithdrawDR: 0,
+        insideCR: 0,
+        insideDR: 0,
+        outsideCR: 0,
+        outsideDR: 0,
+        totalCR: 0,
+        totalDR: 0,
+        pendingCollection: 0,
+        paidCount: 0,
+        pendingCount: 0,
+        totalCustomers: 0,
+        closingBalance: 0
+      };
+    });
+
+    for (const ver of targetVersions) {
+      const vCustomers = customersByVer[ver] || [];
+      const vSummary = await this.getAccountsSummary(ver, mIdx, vCustomers, acc, true);
+      (vSummary.partnerBalances || []).forEach(pb => {
+        const p = partnerAgg[pb.referral];
+        if (!p) return;
+        const outCR = pb.outsideCR || 0;
+        const outDR = pb.outsideDR || 0;
+        const inCR = (pb.transfersIn || 0) - outCR;
+        const inDR = (pb.transfersOut || 0) - outDR;
+
+        p.openingBalance += (pb.openingBalance || 0);
+        p.customerCollectionCR += (pb.collectionsCR || 0);
+        p.customerWithdrawDR += (pb.disbursalsDR || 0);
+        p.insideCR += inCR;
+        p.insideDR += inDR;
+        p.outsideCR += outCR;
+        p.outsideDR += outDR;
+        p.totalCR += (pb.collectionsCR || 0) + inCR + outCR;
+        p.totalDR += (pb.disbursalsDR || 0) + inDR + outDR;
+        p.closingBalance += (pb.closingBalance || 0);
+      });
+    }
+
+    // Build complete Page 2 Transactions + Pending Collection figures
+    const transactions = [];
+    const customerMap = {};
+    targetVersions.forEach(ver => {
+      (customersByVer[ver] || []).forEach(c => {
+        customerMap[c.id] = c;
+      });
+    });
+
+    targetVersions.forEach(ver => {
+      const cfg = CHIT_CONFIGS[ver] || cfg1;
+      const list = customersByVer[ver] || [];
+      list.forEach(c => {
+        if (isPartnerScoped && c.referral !== partnerName) return;
+
+        const scheme = (cfg.schemes && cfg.schemes[c.schemeType]) || (cfg.schemes && Object.values(cfg.schemes)[0]) || { basePayable: parseInt(c.schemeType, 10) || 1000 };
+        const monthPayable = (scheme.monthlyPayable && scheme.monthlyPayable[mIdx]) || scheme.basePayable || parseInt(c.schemeType, 10) || 1000;
+
+        let paidForMonth = 0;
+        (c.payments || []).forEach((payItem, payIdx) => {
+          if (payItem && payItem.isPaid) {
+            const colMonthIdx = payItem.paidDate ? getSchemeMonthFromDate(payItem.paidDate, ver) : payIdx;
+            const targetColIdx = (colMonthIdx !== null && colMonthIdx !== undefined) ? colMonthIdx : payIdx;
+            if (targetColIdx === mIdx) {
+              const itemPayable = (scheme.monthlyPayable && scheme.monthlyPayable[payIdx]) || scheme.basePayable || monthPayable;
+              paidForMonth += itemPayable;
+
+              transactions.push({
+                date: payItem.paidDate || '-',
+                customerName: c.name || '-',
+                customerId: c.shortCustomerId || c.mainCustomerId || c.id || '-',
+                partner: c.referral || '-',
+                scheme: `₹${c.schemeType || '-'}`,
+                description: `Installment Payment (Month ${payIdx + 1})`,
+                crAmount: itemPayable,
+                drAmount: 0,
+                txType: 'COLLECTION'
+              });
+            }
+          }
+        });
+
+        const pendingAmt = Math.max(0, monthPayable - paidForMonth);
+        const pAgg = partnerAgg[c.referral];
+        if (pAgg) {
+          pAgg.totalCustomers += 1;
+          pAgg.pendingCollection += pendingAmt;
+          if (pendingAmt === 0) pAgg.paidCount += 1;
+          else pAgg.pendingCount += 1;
+        }
+      });
+    });
+
+    // Auction Payouts / Withdrawals (Disbursals DR)
+    (acc.disbursals || []).forEach(d => {
+      if (!targetVersions.includes(d.version) || d.monthIndex !== mIdx) return;
+      if (isPartnerScoped && d.disbursedBy !== partnerName) return;
+      const c = customerMap[d.customerId];
+      transactions.push({
+        date: d.date || '-',
+        customerName: d.customerName || (c && c.name) || '-',
+        customerId: (c && (c.shortCustomerId || c.mainCustomerId)) || d.customerId || '-',
+        partner: d.disbursedBy || (c && c.referral) || '-',
+        scheme: c ? `₹${c.schemeType}` : '-',
+        description: `Auction Payout Disbursed${d.disbursedBy ? ' by ' + d.disbursedBy : ''}${d.notes ? ' (' + d.notes + ')' : ''}`,
+        crAmount: 0,
+        drAmount: d.amount || 0,
+        txType: 'DISBURSAL'
+      });
+    });
+
+    // Transfers (Inside CR/DR & Outside CR/DR)
+    (acc.transfers || []).forEach(t => {
+      if (!targetVersions.includes(t.version) || t.monthIndex !== mIdx) return;
+      const isFromOutside = t.fromReferral === 'Others' || (t.isOutside && t.entryType === 'CR');
+      const isToOutside = t.toReferral === 'Others' || (t.isOutside && t.entryType === 'DR');
+      const amt = t.amount || 0;
+
+      if (isPartnerScoped) {
+        if (t.toReferral === partnerName) {
+          const isOut = isFromOutside;
+          transactions.push({
+            date: t.date || '-',
+            customerName: isOut ? (t.otherPartyName || t.otherSenderName || 'Outside Party') : `${t.fromReferral} (Partner)`,
+            customerId: t.id || '-',
+            partner: partnerName,
+            scheme: isOut ? 'Outside CR' : 'Inside CR',
+            description: isOut
+              ? `Outside Cash Received${t.notes ? ' — ' + t.notes : ''}`
+              : `Received from ${t.fromReferral}${t.notes ? ' — ' + t.notes : ''}`,
+            crAmount: amt,
+            drAmount: 0,
+            txType: isOut ? 'OUTSIDE_CR' : 'INSIDE_CR'
+          });
+        }
+        if (t.fromReferral === partnerName) {
+          const isOut = isToOutside;
+          transactions.push({
+            date: t.date || '-',
+            customerName: isOut ? (t.otherPartyName || t.otherRecipientName || 'Outside Party') : `${t.toReferral} (Partner)`,
+            customerId: t.id || '-',
+            partner: partnerName,
+            scheme: isOut ? 'Outside DR' : 'Inside DR',
+            description: isOut
+              ? `Outside Cash Paid${t.notes ? ' — ' + t.notes : ''}`
+              : `Sent to ${t.toReferral}${t.notes ? ' — ' + t.notes : ''}`,
+            crAmount: 0,
+            drAmount: amt,
+            txType: isOut ? 'OUTSIDE_DR' : 'INSIDE_DR'
+          });
+        }
+      } else {
+        // Consolidated Master Admin PDF
+        if (isFromOutside) {
+          transactions.push({
+            date: t.date || '-',
+            customerName: t.otherPartyName || t.otherSenderName || 'Outside Party',
+            customerId: t.id || '-',
+            partner: t.toReferral,
+            scheme: 'Outside CR',
+            description: `Outside Cash Received by ${t.toReferral}${t.notes ? ' — ' + t.notes : ''}`,
+            crAmount: amt,
+            drAmount: 0,
+            txType: 'OUTSIDE_CR'
+          });
+        } else if (isToOutside) {
+          transactions.push({
+            date: t.date || '-',
+            customerName: t.otherPartyName || t.otherRecipientName || 'Outside Party',
+            customerId: t.id || '-',
+            partner: t.fromReferral,
+            scheme: 'Outside DR',
+            description: `Outside Cash Paid by ${t.fromReferral}${t.notes ? ' — ' + t.notes : ''}`,
+            crAmount: 0,
+            drAmount: amt,
+            txType: 'OUTSIDE_DR'
+          });
+        } else {
+          // Inter-partner transfer: Inside DR for sender & Inside CR for recipient (net 0 across overall scheme)
+          transactions.push({
+            date: t.date || '-',
+            customerName: `${t.fromReferral} → ${t.toReferral}`,
+            customerId: t.id || '-',
+            partner: `${t.fromReferral}/${t.toReferral}`,
+            scheme: 'Inside Transfer',
+            description: `Partner Transfer (${t.fromReferral} to ${t.toReferral})${t.notes ? ' — ' + t.notes : ''}`,
+            crAmount: amt,
+            drAmount: amt,
+            txType: 'INSIDE_TRANSFER'
+          });
+        }
+      }
+    });
+
+    transactions.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
+    const partnerSummaries = Object.values(partnerAgg);
+    let summaryObj;
+    if (isPartnerScoped) {
+      const p = partnerAgg[partnerName] || {
+        openingBalance: 0,
+        customerCollectionCR: 0,
+        customerWithdrawDR: 0,
+        insideCR: 0,
+        insideDR: 0,
+        outsideCR: 0,
+        outsideDR: 0,
+        totalCR: 0,
+        totalDR: 0,
+        pendingCollection: 0,
+        paidCount: 0,
+        pendingCount: 0,
+        totalCustomers: 0,
+        closingBalance: 0
+      };
+      summaryObj = {
+        openingBalance: p.openingBalance,
+        totalCollectionCR: p.customerCollectionCR,
+        totalWithdrawDR: p.customerWithdrawDR,
+        insideCR: p.insideCR,
+        insideDR: p.insideDR,
+        outsideCR: p.outsideCR,
+        outsideDR: p.outsideDR,
+        totalCR: p.totalCR,
+        totalDR: p.totalDR,
+        closingBalance: p.closingBalance,
+        pendingCollection: p.pendingCollection,
+        paidCount: p.paidCount,
+        pendingCount: p.pendingCount,
+        totalCustomers: p.totalCustomers
+      };
+    } else {
+      const openingBalance = partnerSummaries.reduce((s, p) => s + p.openingBalance, 0);
+      const totalCollectionCR = partnerSummaries.reduce((s, p) => s + p.customerCollectionCR, 0);
+      const totalWithdrawDR = partnerSummaries.reduce((s, p) => s + p.customerWithdrawDR, 0);
+      const insideCR = partnerSummaries.reduce((s, p) => s + p.insideCR, 0);
+      const insideDR = partnerSummaries.reduce((s, p) => s + p.insideDR, 0);
+      const outsideCR = partnerSummaries.reduce((s, p) => s + p.outsideCR, 0);
+      const outsideDR = partnerSummaries.reduce((s, p) => s + p.outsideDR, 0);
+      const pendingCollection = partnerSummaries.reduce((s, p) => s + p.pendingCollection, 0);
+      const paidCount = partnerSummaries.reduce((s, p) => s + p.paidCount, 0);
+      const pendingCount = partnerSummaries.reduce((s, p) => s + p.pendingCount, 0);
+      const totalCustomers = partnerSummaries.reduce((s, p) => s + p.totalCustomers, 0);
+      const totalCR = totalCollectionCR + outsideCR;
+      const totalDR = totalWithdrawDR + outsideDR;
+      const closingBalance = openingBalance + totalCR - totalDR;
+
+      summaryObj = {
+        openingBalance,
+        totalCollectionCR,
+        totalWithdrawDR,
+        insideCR,
+        insideDR,
+        outsideCR,
+        outsideDR,
+        totalCR,
+        totalDR,
+        closingBalance,
+        pendingCollection,
+        paidCount,
+        pendingCount,
+        totalCustomers
+      };
+    }
+
+    const totalTxCR = transactions.reduce((s, t) => s + (t.crAmount || 0), 0);
+    const totalTxDR = transactions.reduce((s, t) => s + (t.drAmount || 0), 0);
+
+    return {
+      version: version || 'Overall',
+      monthIndex: mIdx,
+      monthName: cleanMonthName,
+      monthYear,
+      partnerName: isPartnerScoped ? partnerName : 'All Partners (Overall Master)',
+      isPartnerScoped,
+      summary: summaryObj,
+      partnerSummaries,
+      transactions,
+      totals: {
+        totalTxCR,
+        totalTxDR,
+        openingBalance: summaryObj.openingBalance,
+        closingBalance: summaryObj.closingBalance
+      }
+    };
   }
 };
 
